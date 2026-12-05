@@ -1,14 +1,15 @@
 {
-  "name": "@andrii-k6a/pi-tmux-branch",
+  "name": "@andrii-k6a/pi-sidefork",
   "version": "0.1.1",
-  "description": "Pi extension for branching the current session into a new tmux pane.",
+  "description": "Fork a Pi session into a new pane in tmux or Rex.",
   "type": "module",
   "keywords": [
     "pi-package",
     "pi-extension",
     "pi",
     "tmux",
-    "branch"
+    "rex",
+    "fork"
   ],
   "files": [
     "src",
@@ -17,7 +18,7 @@
   ],
   "pi": {
     "extensions": [
-      "./src/tmux-branch.ts"
+      "./src/sidefork.ts"
     ]
   },
   "peerDependencies": {

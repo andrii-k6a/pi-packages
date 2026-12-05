@@ -30,7 +30,7 @@
       "./packages/pi-feedback/src/feedback.ts",
       "./packages/pi-inspect/src/inspect.ts",
       "./packages/pi-generative-ui/src/generative-ui.ts",
-      "./packages/pi-tmux-branch/src/tmux-branch.ts",
+      "./packages/pi-sidefork/src/sidefork.ts",
       "./packages/pi-dynamic-workflows/src/dynamic-workflows.ts",
       "./packages/pi-caffeinate/src/caffeinate.ts",
       "./packages/pi-ask-question/src/ask-question.ts"

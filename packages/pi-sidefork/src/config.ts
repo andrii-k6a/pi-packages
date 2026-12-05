@@ -14,24 +14,24 @@ export function parseDirection(value: string): Direction | undefined {
 }
 
 export type DirectionConfig = {
-  description: string;
+  placement: 'right' | 'left' | 'below' | 'above';
   splitFlag: '-h' | '-v';
   before: boolean;
   shortcut: ShortcutKey;
 };
 
 export const directionConfig: Record<Direction, DirectionConfig> = {
-  right: { description: 'right', splitFlag: '-h', before: false, shortcut: 'ctrl+alt+shift+l' },
-  left: { description: 'left', splitFlag: '-h', before: true, shortcut: 'ctrl+alt+shift+h' },
-  down: { description: 'below', splitFlag: '-v', before: false, shortcut: 'ctrl+alt+shift+j' },
-  up: { description: 'above', splitFlag: '-v', before: true, shortcut: 'ctrl+alt+shift+k' }
+  right: { placement: 'right', splitFlag: '-h', before: false, shortcut: 'ctrl+alt+shift+l' },
+  left: { placement: 'left', splitFlag: '-h', before: true, shortcut: 'ctrl+alt+shift+h' },
+  down: { placement: 'below', splitFlag: '-v', before: false, shortcut: 'ctrl+alt+shift+j' },
+  up: { placement: 'above', splitFlag: '-v', before: true, shortcut: 'ctrl+alt+shift+k' }
 };
 
 export type Config = {
   shortcuts: ShortcutConfig;
 };
 
-const packageName = 'pi-tmux-branch';
+const packageName = 'pi-sidefork';
 const settingsFileName = 'settings.json';
 const warningPrefix = `[${packageName}]`;
 
