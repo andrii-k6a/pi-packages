@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { parseArgs, SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 import sidefork from '../src/sidefork.js';
 
@@ -52,6 +52,17 @@ function makeCtx(mode: string) {
   return { ctx, notifications };
 }
 
+// Extensions read Pi's command-line arguments from process.argv.
+function withArgv(...args: string[]) {
+  process.argv = ['node', 'pi', ...args];
+}
+
+// The arguments the new Pi process receives from a Rex split.
+function childArgs(call: [string, string[]]) {
+  const args = call[1];
+  return args.slice(args.indexOf('pi', args.indexOf('--')) + 1);
+}
+
 function shellQuote(value: string) {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
@@ -83,13 +94,21 @@ async function withForkSession(
 }
 
 describe('sidefork command', () => {
+  const originalArgv = process.argv;
+
   beforeEach(() => {
     vi.stubEnv('TMUX', undefined);
     vi.stubEnv('TMUX_PANE', undefined);
     vi.stubEnv('REX_BLOCK', undefined);
+    vi.stubEnv('PI_CODING_AGENT_DIR', undefined);
+    withArgv();
   });
 
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    process.argv = originalArgv;
+  });
 
   test('registers a single command', () => {
     const { commands } = setup();
@@ -190,13 +209,8 @@ describe('sidefork command', () => {
     const { ctx, notifications } = makeCtx('tui');
     ctx.sessionManager = SessionManager.inMemory();
     vi.stubEnv('REX_BLOCK', 'block:origin');
-    const argvLength = process.argv.length;
-    try {
-      process.argv.push('--no-session');
-      await commands.sidefork.handler('', ctx);
-    } finally {
-      process.argv.length = argvLength;
-    }
+    withArgv('--no-session');
+    await commands.sidefork.handler('', ctx);
 
     assert.equal(notifications.length, 0);
     assert.deepEqual(state.execCalls[0][1].slice(-3), ['--', 'pi', '--no-session']);
@@ -205,37 +219,41 @@ describe('sidefork command', () => {
   test('forks the live active leaf into a persisted session when the Rex split succeeds', async () => {
     const { commands, state } = setup();
     const { ctx, notifications } = makeCtx('tui');
-    const argvLength = process.argv.length;
     await withForkSession(async ({ directory, session, source, root, leaf, sibling }) => {
-      try {
-        ctx.cwd = directory;
-        ctx.sessionManager = session;
-        const sourceContents = readFileSync(source, 'utf8');
-        const extension = join(directory, 'temp extension.ts');
-        process.argv.push('-e', extension);
-        vi.stubEnv('REX_BLOCK', 'block:origin');
+      ctx.cwd = directory;
+      ctx.sessionManager = session;
+      const sourceContents = readFileSync(source, 'utf8');
+      const extension = join(directory, 'temp extension.ts');
+      withArgv('-e', extension);
+      // Pi never changes its working directory, so flags were typed in the session directory.
+      vi.spyOn(process, 'cwd').mockReturnValue(directory);
+      vi.stubEnv('REX_BLOCK', 'block:origin');
 
-        await commands.sidefork.handler('down', ctx);
+      await commands.sidefork.handler('down', ctx);
 
-        const [command, args] = state.execCalls[0];
-        assert.equal(command, 'rex');
-        const fork = args.at(-1) as string;
-        assert.deepEqual(args.slice(-6), ['--', 'pi', '-e', extension, '--session', fork]);
-        assert.notEqual(fork, source);
-        assert.equal(readFileSync(source, 'utf8'), sourceContents);
-        assert.equal(session.getLeafId(), leaf);
+      const [command, args] = state.execCalls[0];
+      assert.equal(command, 'rex');
+      const fork = args.at(-1) as string;
+      assert.deepEqual(childArgs(state.execCalls[0]), [
+        '--session-dir',
+        session.getCustomSessionDir() as string,
+        '-e',
+        extension,
+        '--session',
+        fork
+      ]);
+      assert.notEqual(fork, source);
+      assert.equal(readFileSync(source, 'utf8'), sourceContents);
+      assert.equal(session.getLeafId(), leaf);
 
-        const forked = SessionManager.open(fork);
-        assert.equal(forked.getHeader()?.parentSession, source);
-        assert.deepEqual(
-          forked.getBranch().map((entry) => entry.id),
-          [root, leaf]
-        );
-        assert.ok(!forked.getEntries().some((entry) => entry.id === sibling));
-        assert.equal(notifications.at(-1)?.level, 'info');
-      } finally {
-        process.argv.length = argvLength;
-      }
+      const forked = SessionManager.open(fork);
+      assert.equal(forked.getHeader()?.parentSession, source);
+      assert.deepEqual(
+        forked.getBranch().map((entry) => entry.id),
+        [root, leaf]
+      );
+      assert.ok(!forked.getEntries().some((entry) => entry.id === sibling));
+      assert.equal(notifications.at(-1)?.level, 'info');
     });
   });
 
@@ -373,6 +391,286 @@ describe('sidefork command', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  describe('new pane arguments', () => {
+    const unsavedSession = (customSessionDir?: string) => ({
+      getSessionFile: () => '/nonexistent/session.jsonl',
+      getSessionDir: () => customSessionDir ?? '/nonexistent',
+      getCustomSessionDir: () => customSessionDir,
+      getLeafId: () => undefined
+    });
+
+    async function run(sessionManager: unknown, configure?: (ctx: { cwd: string }) => void) {
+      const { commands, state } = setup();
+      const { ctx, notifications } = makeCtx('tui');
+      ctx.sessionManager = sessionManager as never;
+      configure?.(ctx);
+      vi.stubEnv('REX_BLOCK', 'block:origin');
+      await commands.sidefork.handler('right', ctx);
+      return { state, notifications, args: state.execCalls[0] && childArgs(state.execCalls[0]) };
+    }
+
+    test('repeats a session directory that is not the default', async () => {
+      const { args, notifications } = await run(unsavedSession('/custom/sessions'));
+
+      assert.deepEqual(notifications, []);
+      assert.deepEqual(args, ['--session-dir', '/custom/sessions']);
+    });
+
+    test('repeats an agent directory that is not the default', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'pi agent dir '));
+      try {
+        vi.stubEnv('PI_CODING_AGENT_DIR', join(root, 'agent'));
+        withArgv('--agent-dir', join(root, 'agent'));
+
+        const saved = await run(unsavedSession('/custom/sessions'));
+        assert.deepEqual(saved.args, [
+          '--agent-dir',
+          join(root, 'agent'),
+          '--session-dir',
+          '/custom/sessions'
+        ]);
+
+        const ephemeral = await run(SessionManager.inMemory(), () => withArgv('--no-session'));
+        assert.deepEqual(ephemeral.args, ['--agent-dir', join(root, 'agent'), '--no-session']);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    test('does not repeat the default agent directory', async () => {
+      vi.stubEnv('PI_CODING_AGENT_DIR', join(homedir(), '.pi', 'agent'));
+
+      const { args } = await run(unsavedSession());
+
+      assert.deepEqual(args, []);
+    });
+
+    test('keeps an ephemeral session out of session storage', async () => {
+      withArgv('--no-session', '--session-dir', '/custom/sessions', '-t', 'read');
+      const { args } = await run(SessionManager.inMemory());
+
+      assert.deepEqual(args, ['-t', 'read', '--no-session']);
+    });
+
+    test('repeats restriction and resource flags in order and nothing else', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'pi flags '));
+      try {
+        const agentDir = join(root, 'agent');
+        vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+        const repeated = [
+          '-ne',
+          '-e',
+          './ext.ts',
+          '--extension',
+          'builtin:mcp',
+          '-t',
+          'read,grep',
+          '--exclude-tools',
+          'bash',
+          '-nbt',
+          '-nt',
+          '--no-mcp',
+          '-ns',
+          '--skill',
+          './skills',
+          '-np',
+          '--prompt-template',
+          './prompts',
+          '--no-themes',
+          '--theme',
+          './theme.json',
+          '-nc',
+          // A flag value can look like a flag.
+          '--system-prompt',
+          '-a',
+          '--append-system-prompt',
+          'Be brief',
+          '--models',
+          'anthropic/*,openai/*',
+          '-na'
+        ];
+        withArgv(
+          '--api-key',
+          'sk-secret',
+          '--agent-dir',
+          agentDir,
+          ...repeated.slice(0, 12),
+          '--provider',
+          'openai',
+          '--model',
+          'gpt:high',
+          '--thinking',
+          'high',
+          '--name',
+          'Work',
+          ...repeated.slice(12),
+          '--approve',
+          '-a',
+          '--continue',
+          '--session',
+          'old-session',
+          '--session-id',
+          'id',
+          '--fork',
+          'other',
+          '--session-dir',
+          '/ignored/by/argv',
+          '--use-theme',
+          'dark',
+          '--tui-mode',
+          'regular',
+          '--verbose',
+          '--offline',
+          '--plan',
+          '--extension=./not-a-pi-flag.ts',
+          '@notes.md',
+          'fix the failing test'
+        );
+
+        const { args } = await run(unsavedSession());
+
+        assert.deepEqual(args, ['--agent-dir', agentDir, ...repeated]);
+        const parsed = parseArgs(args as string[]);
+        assert.deepEqual(parsed.diagnostics, []);
+        assert.deepEqual(parsed.messages, []);
+        assert.deepEqual(parsed.fileArgs, []);
+        assert.equal(parsed.apiKey, undefined);
+        assert.equal(parsed.projectTrustOverride, false);
+        assert.equal(parsed.systemPrompt, '-a');
+        assert.equal(parsed.unknownFlags.size, 1);
+        assert.equal(parsed.unknownFlags.get('agent-dir'), agentDir);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    test('does not repeat --approve', async () => {
+      withArgv('-a', '--no-extensions', '--approve');
+
+      const { args } = await run(unsavedSession());
+
+      assert.deepEqual(args, ['--no-extensions']);
+    });
+
+    test('refuses to repeat flags typed in another directory than the session runs in', async () => {
+      await withForkSession(async ({ directory, session, source }) => {
+        withArgv('-e', './ext.ts');
+        const { state, notifications } = await run(session, (ctx) => {
+          ctx.cwd = directory;
+        });
+
+        assert.equal(state.execCalled, false);
+        assert.deepEqual(readdirSync(directory), [basename(source)]);
+        assert.equal(notifications.length, 1);
+        assert.equal(notifications[0].level, 'error');
+      });
+    });
+
+    test('forks a session re-rooted to the current directory into that directory', async () => {
+      const root = mkdtempSync(join(tmpdir(), "pi re-rooted fork's session "));
+      try {
+        const agentDir = join(root, 'agent');
+        const oldCwd = join(root, 'old project');
+        const newCwd = join(root, 'new project');
+        mkdirSync(newCwd);
+        vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+
+        const original = SessionManager.create(oldCwd);
+        const first = original.appendMessage({ role: 'user', content: 'first', timestamp: 0 });
+        const second = original.appendMessage({ role: 'user', content: 'second', timestamp: 0 });
+        const source = original.getSessionFile() as string;
+        const sourceContents = readFileSync(source, 'utf8');
+        // "Continue in current cwd" opens the session with another working directory.
+        const live = SessionManager.open(source, undefined, newCwd);
+        assert.equal(live.getCwd(), newCwd);
+
+        const { state, notifications, args } = await run(live, (ctx) => {
+          ctx.cwd = newCwd;
+        });
+
+        assert.deepEqual(
+          notifications.map((item) => item.level),
+          ['info']
+        );
+        assert.equal(state.execCalls.length, 1);
+        const fork = (args as string[]).at(-1) as string;
+        assert.deepEqual(args, ['--agent-dir', agentDir, '--session', fork]);
+        assert.equal(dirname(fork), live.getSessionDir());
+        assert.ok(dirname(fork).startsWith(join(agentDir, 'sessions')));
+        const forked = SessionManager.open(fork);
+        assert.equal(forked.getCwd(), newCwd);
+        assert.equal(forked.getHeader()?.parentSession, source);
+        assert.deepEqual(
+          forked.getBranch().map((entry) => entry.id),
+          [first, second]
+        );
+        assert.equal(readFileSync(source, 'utf8'), sourceContents);
+        assert.equal(live.getCwd(), newCwd);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    test('creates the session folder for a summary-only fork of a re-rooted session', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'pi re-rooted summary '));
+      try {
+        const agentDir = join(root, 'agent');
+        const newCwd = join(root, 'new project');
+        mkdirSync(newCwd);
+        vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+
+        const original = SessionManager.create(join(root, 'old project'));
+        original.appendMessage({ role: 'user', content: 'abandoned branch', timestamp: 0 });
+        const summary = original.branchWithSummary(null, 'Summary of the abandoned branch');
+        const live = SessionManager.open(original.getSessionFile() as string, undefined, newCwd);
+        assert.equal(live.getLeafId(), summary);
+        assert.ok(!existsSync(live.getSessionDir()));
+
+        const { notifications, args } = await run(live, (ctx) => {
+          ctx.cwd = newCwd;
+        });
+
+        assert.deepEqual(
+          notifications.map((item) => item.level),
+          ['info']
+        );
+        const fork = (args as string[]).at(-1) as string;
+        assert.equal(dirname(fork), live.getSessionDir());
+        const forked = SessionManager.open(fork);
+        assert.equal(forked.getCwd(), newCwd);
+        assert.deepEqual(
+          forked.getBranch().map((entry) => entry.id),
+          [summary]
+        );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    test('stores the fork of a default-storage session in the default folder', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'pi default storage '));
+      try {
+        const agentDir = join(root, 'agent');
+        const cwd = join(root, 'project');
+        mkdirSync(cwd);
+        vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+        const session = SessionManager.create(cwd);
+        session.appendMessage({ role: 'user', content: 'hello', timestamp: 0 });
+        assert.equal(session.getCustomSessionDir(), undefined);
+
+        const { args } = await run(session, (ctx) => {
+          ctx.cwd = cwd;
+        });
+
+        const fork = (args as string[]).at(-1) as string;
+        assert.deepEqual(args, ['--agent-dir', agentDir, '--session', fork]);
+        assert.equal(dirname(fork), session.getSessionDir());
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
   });
 
   test.each([undefined, ''])(

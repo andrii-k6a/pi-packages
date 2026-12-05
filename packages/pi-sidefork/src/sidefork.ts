@@ -1,8 +1,22 @@
-import { closeSync, existsSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import {
+  type Args,
+  CONFIG_DIR_NAME,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
+  getAgentDir,
+  parseArgs,
   SessionManager
 } from '@earendil-works/pi-coding-agent';
 import {
@@ -35,32 +49,72 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
-function getTemporaryExtensionCliArgs(argv = process.argv): string[] {
-  const extensionArgs: string[] = [];
+// The flags in Pi's `Args.resumeFlags` that take a value. Keep in sync with Pi's parser.
+const FLAGS_WITH_VALUE = new Set([
+  '--tools',
+  '-t',
+  '--exclude-tools',
+  '-xt',
+  '--extension',
+  '-e',
+  '--skill',
+  '--prompt-template',
+  '--theme',
+  '--system-prompt',
+  '--append-system-prompt',
+  '--models'
+]);
+// `--approve` trusts project files for one process; a new pane asks for its own decision instead.
+const APPROVE_FLAGS = new Set(['--approve', '-a']);
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-
-    if (arg === '-e' || arg === '--extension') {
-      const spec = argv[i + 1];
-      if (spec) {
-        extensionArgs.push(arg, spec);
-        i++;
-      }
-      continue;
-    }
-
-    if (arg.startsWith('--extension=')) {
-      extensionArgs.push(arg);
+function inheritedFlags({ resumeFlags }: Args): string[] {
+  // Pi's parser picks the flags: it leaves out secrets (--api-key), prompts, and session selection.
+  const flags: string[] = [];
+  for (let i = 0; i < resumeFlags.length; i++) {
+    const flag = resumeFlags[i];
+    if (FLAGS_WITH_VALUE.has(flag)) {
+      flags.push(...resumeFlags.slice(i, i + 2));
+      i++;
+    } else if (!APPROVE_FLAGS.has(flag)) {
+      flags.push(flag);
     }
   }
-
-  return extensionArgs;
+  return flags;
 }
 
-function splitArgs(target: PaneTarget, direction: Direction, cwd: string, extraArgs: string[]) {
+function samePath(a: string, b: string): boolean {
+  const key = (path: string) => {
+    let resolved = resolve(path);
+    try {
+      resolved = realpathSync(resolved);
+    } catch {
+      // A path that doesn't exist yet compares as written.
+    }
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  return key(a) === key(b);
+}
+
+// ReadonlySessionManager leaves out getCustomSessionDir, but Pi passes the live SessionManager.
+function getCustomSessionDir(sessionManager: ExtensionContext['sessionManager']) {
+  return (
+    sessionManager as unknown as Partial<Pick<SessionManager, 'getCustomSessionDir'>>
+  ).getCustomSessionDir?.();
+}
+
+// The new pane doesn't inherit Pi's environment, so repeat folders that differ from the defaults.
+function storageFlags(customSessionDir: string | undefined): string[] {
+  const flags: string[] = [];
+  const agentDir = resolve(getAgentDir());
+  if (!samePath(agentDir, join(homedir(), CONFIG_DIR_NAME, 'agent'))) {
+    flags.push('--agent-dir', agentDir);
+  }
+  if (customSessionDir) flags.push('--session-dir', customSessionDir);
+  return flags;
+}
+
+function splitArgs(target: PaneTarget, direction: Direction, cwd: string, piArgs: string[]) {
   const { placement, splitFlag, before } = directionConfig[direction];
-  const piArgs = [...getTemporaryExtensionCliArgs(), ...extraArgs];
 
   if (target.backend === 'rex') {
     return [
@@ -97,6 +151,8 @@ function materializeFork(sessionManager: SessionManager, forkFile: string): void
 
   const header = sessionManager.getHeader();
   if (!header) throw new Error('fork session has no header');
+  // Pi creates a session folder when it writes the first file, so the folder may not exist yet.
+  mkdirSync(dirname(forkFile), { recursive: true });
   const content = [header, ...sessionManager.getEntries()]
     .map((entry) => `${JSON.stringify(entry)}\n`)
     .join('');
@@ -136,23 +192,36 @@ async function forkIntoPane(
     return;
   }
 
+  const startupArgs = parseArgs(process.argv.slice(2));
+  const flags = inheritedFlags(startupArgs);
+  // Pi resolves relative flag paths from its start directory; the new pane starts in ctx.cwd.
+  if (flags.length > 0 && !samePath(ctx.cwd, process.cwd())) {
+    ctx.ui.notify(
+      'Sidefork cannot repeat the startup flags because this session runs in another directory than Pi started in',
+      'error'
+    );
+    return;
+  }
+
   const currentSessionFile = ctx.sessionManager.getSessionFile();
   const leafId = ctx.sessionManager.getLeafId();
-  const piArgs: string[] = [];
+  const customSessionDir = getCustomSessionDir(ctx.sessionManager);
+  if (!currentSessionFile && !startupArgs.noSession) {
+    ctx.ui.notify('No saved Pi session to fork', 'error');
+    return;
+  }
+
+  // An ephemeral session has no session directory to repeat.
+  const piArgs = [...storageFlags(currentSessionFile ? customSessionDir : undefined), ...flags];
   let forkFile: string | undefined;
   if (!currentSessionFile) {
-    if (!process.argv.includes('--no-session')) {
-      ctx.ui.notify('No saved Pi session to fork', 'error');
-      return;
-    }
     piArgs.push('--no-session');
   } else if (leafId && existsSync(currentSessionFile)) {
     try {
       // Branching switches the manager to the fork; leave the live manager alone.
-      const sessionManager = SessionManager.open(
-        currentSessionFile,
-        ctx.sessionManager.getSessionDir()
-      );
+      // Like Pi's own fork, keep the session's running directory (it can differ from the header's)
+      // and its session directory.
+      const sessionManager = SessionManager.open(currentSessionFile, customSessionDir, ctx.cwd);
       forkFile = sessionManager.createBranchedSession(leafId);
       if (!forkFile) throw new Error('no fork session was created');
       materializeFork(sessionManager, forkFile);
