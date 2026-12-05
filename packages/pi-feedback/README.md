@@ -4,7 +4,7 @@ Pi extension for reviewing the latest assistant message in your external editor 
 
 ## What it does
 
-Run `/feedback` in Pi to open the latest assistant response in `$VISUAL` or `$EDITOR`. After you save and close the editor, the extension stores:
+Run `/feedback` in Pi to open the latest assistant response in your external editor: the `externalEditor` setting in your global Pi settings (`<agent-dir>/settings.json`), then `$VISUAL`, then `$EDITOR`. A project's `.pi/settings.json` is ignored, because the command runs through a shell and a project must not choose it. If none is configured, the review is skipped with a warning. Unlike Pi's `Ctrl+G`, there is no `nano` or Notepad fallback. After you save and close the editor, the extension stores:
 
 - `original.md`
 - `edited.md`
@@ -28,7 +28,7 @@ Edit the assistant message, save, and close your editor. Pi will stage the revie
 Run directly from this repo:
 
 ```bash
-pi -e ./feedback.ts
+pi -e ./src/feedback.ts
 ```
 
 Or install the local package:

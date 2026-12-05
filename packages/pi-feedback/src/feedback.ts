@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { type ExtensionAPI, getAgentDir, SettingsManager } from '@earendil-works/pi-coding-agent';
 
 const PLACEHOLDER = '[Review feedback]';
 const CUSTOM_PENDING = 'review-feedback-pending';
@@ -34,6 +34,7 @@ type TUI = {
 
 type ReviewContext = {
   mode: string;
+  cwd: string;
   ui: {
     custom<T>(
       factory: (
@@ -59,12 +60,19 @@ class ExternalEditorLauncher implements Component {
   #started = false;
 
   readonly #initialText: string;
+  readonly #editorCommand: string | undefined;
   readonly #onDone: (result: ExternalEditorResult) => void;
   readonly #tui: TUI;
 
-  constructor(tui: TUI, initialText: string, onDone: (result: ExternalEditorResult) => void) {
+  constructor(
+    tui: TUI,
+    initialText: string,
+    editorCommand: string | undefined,
+    onDone: (result: ExternalEditorResult) => void
+  ) {
     this.#tui = tui;
     this.#initialText = initialText;
+    this.#editorCommand = editorCommand;
     this.#onDone = onDone;
   }
 
@@ -80,7 +88,7 @@ class ExternalEditorLauncher implements Component {
   invalidate(): void {}
 
   #open(): void {
-    this.#onDone(openExternalMarkdownEditor(this.#tui, this.#initialText));
+    this.#onDone(openExternalMarkdownEditor(this.#tui, this.#initialText, this.#editorCommand));
   }
 }
 
@@ -139,10 +147,31 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function openExternalMarkdownEditor(tui: TUI, initialText: string): ExternalEditorResult {
-  const editorCommand = process.env.VISUAL || process.env.EDITOR;
+/**
+ * The editor command for the review: `externalEditor` from the global settings, then `VISUAL`, then
+ * `EDITOR`. Project settings are ignored because the command runs through a shell and a project
+ * must not choose it. Pi's `nano`/Notepad fallback is left out so a review never silently opens an
+ * editor the user did not choose.
+ */
+export function resolveEditorCommand(cwd: string): string | undefined {
+  const configured = SettingsManager.create(cwd, getAgentDir(), {
+    projectTrusted: false
+  }).getGlobalSettings().externalEditor;
+  if (typeof configured === 'string' && configured.trim() !== '') return configured;
+  return process.env.VISUAL || process.env.EDITOR || undefined;
+}
+
+function openExternalMarkdownEditor(
+  tui: TUI,
+  initialText: string,
+  editorCommand: string | undefined
+): ExternalEditorResult {
   if (!editorCommand) {
-    return { ok: false, reason: 'No VISUAL or EDITOR is configured.' };
+    return {
+      ok: false,
+      reason:
+        'No external editor is configured. Set externalEditor in Pi settings, or VISUAL or EDITOR.'
+    };
   }
 
   const tempFile = join(tmpdir(), `pi-review-feedback-${Date.now()}-${randomUUID()}.md`);
@@ -303,9 +332,10 @@ export default function reviewFeedbackExtension(pi: ExtensionAPI) {
       return;
     }
 
+    const editorCommand = resolveEditorCommand(ctx.cwd);
     const editorResult = await ctx.ui.custom<ExternalEditorResult>(
       (tui, _theme, _keybindings, done) => {
-        return new ExternalEditorLauncher(tui, markdown, done);
+        return new ExternalEditorLauncher(tui, markdown, editorCommand, done);
       }
     );
 
