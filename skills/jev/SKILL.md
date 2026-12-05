@@ -109,7 +109,7 @@ to the remaining budget for `models.classify()` calls before mapping over it. Pi
 model calls at once per script and queues the rest. A call can retry a provider request.
 Return the top matches, counts, errors, or review IDs the task needs.
 TypeSafe’s `Box` question is unavailable in Pi’s classifier interface.
-For the installed contract, see `docs/codemode.md#classify` and `docs/models.md#use-classifier-models` in
+For the installed contract, see `docs/codemode.md#classify` and `docs/models.md#use-decision-models` in
 `@earendil-works/pi-coding-agent`.
 
 ## Test before scaling up
