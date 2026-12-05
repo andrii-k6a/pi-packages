@@ -52,7 +52,11 @@ export default function askQuestion(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const questions = normalizeQuestions(params);
 
-      if (ctx.mode !== 'tui') {
+      // custom() needs a real terminal and returns undefined in RPC, so only tui mode asks.
+      // A tui host that resolves custom() to nothing is also unavailable.
+      const result =
+        ctx.mode === 'tui' ? await runQuestionDialog(ctx, questions, signal) : undefined;
+      if (!result) {
         const details: AskUserQuestionDetails = {
           cancelled: true,
           answers: [],
@@ -61,7 +65,6 @@ export default function askQuestion(pi: ExtensionAPI): void {
         return { content: [{ type: 'text', text: UNAVAILABLE_TEXT }], details };
       }
 
-      const result = await runQuestionDialog(ctx, questions, signal);
       return { content: [{ type: 'text', text: formatDetails(result) }], details: result };
     },
 

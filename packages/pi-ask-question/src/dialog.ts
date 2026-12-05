@@ -13,21 +13,29 @@ import {
   matchesKey,
   type TUI
 } from '@earendil-works/pi-tui';
+import { blockedMessage } from './format.js';
+import { type DialogKeybindings, type KeyLabels, resolveKeyLabels } from './keys.js';
 import { renderDialog } from './render.js';
 import type { NormalizedQuestion } from './schema.js';
 import { type DialogAction, type DialogResult, DialogState } from './state.js';
 
-/** Map raw terminal input to a semantic dialog action. */
-export function decodeAction(data: string): DialogAction | undefined {
-  if (matchesKey(data, Key.up)) return 'up';
-  if (matchesKey(data, Key.down)) return 'down';
+/**
+ * Map raw terminal input to a semantic dialog action. Up, down, confirm and cancel follow the
+ * user's `tui.select.*` keybindings. Tab, Shift+Tab, left, right and Space are fixed.
+ */
+export function decodeAction(
+  data: string,
+  keybindings: DialogKeybindings
+): DialogAction | undefined {
+  if (keybindings.matches(data, 'tui.select.up')) return 'up';
+  if (keybindings.matches(data, 'tui.select.down')) return 'down';
+  if (keybindings.matches(data, 'tui.select.confirm')) return 'enter';
+  if (keybindings.matches(data, 'tui.select.cancel')) return 'escape';
   if (matchesKey(data, Key.shift('tab'))) return 'shiftTab';
   if (matchesKey(data, Key.tab)) return 'tab';
   if (matchesKey(data, Key.left)) return 'left';
   if (matchesKey(data, Key.right)) return 'right';
-  if (matchesKey(data, Key.enter)) return 'enter';
   if (matchesKey(data, Key.space)) return 'space';
-  if (matchesKey(data, Key.escape)) return 'escape';
   return undefined;
 }
 
@@ -50,19 +58,24 @@ class AskQuestionDialog implements Component, Focusable {
   readonly #questions: NormalizedQuestion[];
   readonly #state: DialogState;
   readonly #editor: Editor;
-  readonly #previewCache = new Map<string, string[]>();
-  #cachedLines: string[] | undefined;
+  readonly #keybindings: DialogKeybindings;
+  readonly #keyLabels: KeyLabels;
+  readonly #previewCache = new Map<string, readonly string[]>();
+  #cachedLines: readonly string[] | undefined;
   #cachedWidth: number | undefined;
   #focusedState = false;
 
   constructor(
     tui: TUI,
     theme: Theme,
+    keybindings: DialogKeybindings,
     questions: NormalizedQuestion[],
     done: (result: DialogResult) => void
   ) {
     this.#tui = tui;
     this.#theme = theme;
+    this.#keybindings = keybindings;
+    this.#keyLabels = resolveKeyLabels(keybindings);
     this.#questions = questions;
     this.#state = new DialogState(questions, done);
     this.#editor = new Editor(tui, editorTheme(theme));
@@ -90,7 +103,7 @@ class AskQuestionDialog implements Component, Focusable {
 
   handleInput(data: string): void {
     if (this.#state.snapshot().inputMode) {
-      if (matchesKey(data, Key.escape)) {
+      if (this.#keybindings.matches(data, 'tui.select.cancel')) {
         this.#state.cancelCustomInput();
         this.#editor.setText('');
         this.#refresh();
@@ -101,7 +114,7 @@ class AskQuestionDialog implements Component, Focusable {
       return;
     }
 
-    const action = decodeAction(data);
+    const action = decodeAction(data, this.#keybindings);
     if (!action) return;
 
     this.#state.handleAction(action);
@@ -112,11 +125,12 @@ class AskQuestionDialog implements Component, Focusable {
     this.#refresh();
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     if (this.#cachedLines && this.#cachedWidth === width) return this.#cachedLines;
     const lines = renderDialog(this.#questions, this.#state.snapshot(), this.#theme, width, {
       renderPreview: (markdown, innerWidth) => this.#renderPreview(markdown, innerWidth),
-      renderEditor: (editorWidth) => this.#editor.render(editorWidth)
+      renderEditor: (editorWidth) => this.#editor.render(editorWidth),
+      keyLabels: this.#keyLabels
     });
     this.#cachedLines = lines;
     this.#cachedWidth = width;
@@ -131,7 +145,7 @@ class AskQuestionDialog implements Component, Focusable {
     this.#editor.invalidate();
   }
 
-  #renderPreview(markdown: string, innerWidth: number): string[] {
+  #renderPreview(markdown: string, innerWidth: number): readonly string[] {
     const key = `${innerWidth}\u0000${markdown}`;
     const cached = this.#previewCache.get(key);
     if (cached) return cached;
@@ -147,27 +161,34 @@ class AskQuestionDialog implements Component, Focusable {
   }
 }
 
-/** Open the questionnaire and resolve once the user submits or dismisses it. */
+/**
+ * Open the questionnaire and resolve once the user submits or dismisses it. Resolves to `undefined`
+ * when the host cannot show custom components, as in RPC mode.
+ */
 export function runQuestionDialog(
   ctx: ExtensionContext,
   questions: NormalizedQuestion[],
   signal?: AbortSignal
-): Promise<DialogResult> {
-  return ctx.ui.custom<DialogResult>((tui, theme, _keybindings, done) => {
-    let settled = false;
-    const dialog = new AskQuestionDialog(tui, theme, questions, (result) => {
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      done(result);
-    });
+): Promise<DialogResult | undefined> {
+  return ctx.ui.custom<DialogResult | undefined>(
+    (tui, theme, keybindings, done) => {
+      let settled = false;
+      const dialog = new AskQuestionDialog(tui, theme, keybindings, questions, (result) => {
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        done(result);
+      });
 
-    function onAbort(): void {
-      if (!settled) dialog.cancel();
-    }
+      function onAbort(): void {
+        if (!settled) dialog.cancel();
+      }
 
-    if (signal?.aborted) dialog.cancel();
-    else signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) dialog.cancel();
+      else signal?.addEventListener('abort', onAbort, { once: true });
 
-    return dialog;
-  });
+      return dialog;
+    },
+    // custom() does not report itself as waiting, so request blocked program status (OSC 7501).
+    { blocked: { kind: 'question', message: blockedMessage(questions.length) } }
+  );
 }

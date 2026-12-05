@@ -1,5 +1,6 @@
 import type { Theme, ThemeColor } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
+import { DEFAULT_KEY_LABELS, type KeyLabels } from './keys.js';
 import {
   boxLines,
   clampLines,
@@ -17,22 +18,50 @@ export type ThemeLike = Pick<Theme, 'fg' | 'bg' | 'bold'>;
 
 export interface RenderDeps {
   /** Render markdown preview content to at most `innerWidth` columns. */
-  renderPreview(markdown: string, innerWidth: number): string[];
+  renderPreview(markdown: string, innerWidth: number): readonly string[];
   /** Render the free-text editor to at most `width` columns. */
-  renderEditor(width: number): string[];
+  renderEditor(width: number): readonly string[];
+  /** Keys shown in the help line. Defaults to Pi's default keybindings. */
+  keyLabels?: KeyLabels;
 }
 
-export function helpText(question: NormalizedQuestion | undefined, snap: DialogSnapshot): string {
-  if (snap.inputMode) return 'Enter submit • Esc back to options';
-  if (snap.onSubmitTab) return 'Tab/←→ navigate • Enter submit • Esc cancel';
+/** `Enter select`, or nothing when the user has unbound the key. */
+function hint(key: string, action: string): string | undefined {
+  return key ? `${key} ${action}` : undefined;
+}
 
-  const navigate = snap.isMulti ? 'Tab/←→ questions • ↑↓ move' : '↑↓ navigate';
+function joinHints(hints: (string | undefined)[]): string {
+  return hints.filter((entry): entry is string => entry !== undefined).join(' • ');
+}
+
+export function helpText(
+  question: NormalizedQuestion | undefined,
+  snap: DialogSnapshot,
+  keys: KeyLabels = DEFAULT_KEY_LABELS
+): string {
+  if (snap.inputMode) {
+    return joinHints([hint(keys.submit, 'submit'), hint(keys.cancel, 'back to options')]);
+  }
+  if (snap.onSubmitTab) {
+    return joinHints([
+      'Tab/←→ navigate',
+      hint(keys.confirm, 'submit'),
+      hint(keys.cancel, 'cancel')
+    ]);
+  }
+
+  const navigate = snap.isMulti
+    ? ['Tab/←→ questions', hint(keys.navigate, 'move')]
+    : [hint(keys.navigate, 'navigate')];
+  const cancel = hint(keys.cancel, 'cancel');
   if (question?.multiSelect) {
     const state = snap.questions[snap.tabIndex];
-    if (state && !state.answered) return `${navigate} • Space select at least one • Esc cancel`;
-    return `${navigate} • Space toggle • Enter confirm • Esc cancel`;
+    if (state && !state.answered) {
+      return joinHints([...navigate, 'Space select at least one', cancel]);
+    }
+    return joinHints([...navigate, 'Space toggle', hint(keys.confirm, 'confirm'), cancel]);
   }
-  return `${navigate} • Enter select • Esc cancel`;
+  return joinHints([...navigate, hint(keys.confirm, 'select'), cancel]);
 }
 
 function renderTabBar(
@@ -219,7 +248,11 @@ export function renderDialog(
 
   lines.push('');
   lines.push(
-    ...wrapWithPrefix(' ', theme.fg('dim', helpText(questions[snap.tabIndex], snap)), renderWidth)
+    ...wrapWithPrefix(
+      ' ',
+      theme.fg('dim', helpText(questions[snap.tabIndex], snap, deps.keyLabels)),
+      renderWidth
+    )
   );
   lines.push(rule);
 

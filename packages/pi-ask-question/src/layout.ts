@@ -32,8 +32,8 @@ export function padToWidth(line: string, width: number): string {
 
 /** Place two blocks of lines side by side, padding the shorter one. */
 export function joinColumns(
-  left: string[],
-  right: string[],
+  left: readonly string[],
+  right: readonly string[],
   leftWidth: number,
   gap: number = COLUMN_GAP
 ): string[] {
@@ -51,7 +51,7 @@ export function joinColumns(
 
 /** Frame content in a single-line box. Total width is `innerWidth + 2`. */
 export function boxLines(
-  content: string[],
+  content: readonly string[],
   innerWidth: number,
   colorize: (text: string) => string
 ): string[] {
@@ -83,10 +83,10 @@ export function computePreviewLayout(width: number): PreviewLayout | undefined {
 
 /** Clip to `max` lines, replacing the tail with a note about what was hidden. */
 export function clampLines(
-  lines: string[],
+  lines: readonly string[],
   max: number,
   note: (hidden: number) => string
-): string[] {
+): readonly string[] {
   if (max <= 0) return [];
   if (lines.length <= max) return lines;
   const kept = lines.slice(0, max - 1);

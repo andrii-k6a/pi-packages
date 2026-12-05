@@ -66,6 +66,8 @@ Multi-select question:
 | `Esc` in the editor | Discard the text and go back to the options |
 | `Esc` in the options | Dismiss the whole questionnaire |
 
+Moving, confirming and cancelling follow your Pi keybindings: `tui.select.up`, `tui.select.down`, `tui.select.confirm` and `tui.select.cancel` (`Esc` and `Ctrl+C` by default). In the free-text editor, `tui.input.submit` submits. Remap them in `keybindings.json` and the help line shows your keys. `Tab`, `Shift+Tab`, `←` / `→` and `Space` are fixed.
+
 A `Type something.` row is appended to every question automatically, so you are never boxed in by the offered options. With several questions, a tab bar tracks progress (`□` unanswered, `■` answered) and submission happens from the trailing `✓ Submit` tab once every question has an answer.
 
 Answered questions can be revisited with `Tab` before submitting; a new pick replaces the old one.
@@ -129,7 +131,8 @@ The structured `details` payload is:
 ## Behavior notes
 
 - **Rejected calls.** Malformed calls throw a descriptive error naming the exact path, so the model can retry. Beyond the schema limits, the extension rejects reserved option labels (`Other`, `Type something.`, `Something else` — the free-text row is automatic), duplicate headers, and whitespace-only strings.
-- **Non-interactive runs.** In `print`, `json`, and `rpc` modes there is no dialog, so the call returns without error, reporting `unavailable: true` and telling the model to proceed on its own judgement and state its assumptions.
+- **Non-interactive runs.** In `print`, `json`, and `rpc` modes there is no dialog, so the call returns without error, reporting `unavailable: true` and telling the model to proceed on its own judgement and state its assumptions. RPC reports a UI but cannot host the dialog, so the tool does not try. A TUI host whose `custom()` resolves to nothing is also `unavailable`.
+- **Program status.** While the dialog waits, terminals that support Pi's program status (OSC 7501; see Pi's terminal-setup docs) show Pi as blocked on a question, with the message `Answer N questions`. The message is generic because Pi's reports never carry model output.
 - **Aborting.** If the tool call is cancelled while the dialog is open, the dialog closes and reports a dismissal.
 - **Sequential execution.** The tool takes over the editor, so it is registered with `executionMode: 'sequential'` and never runs alongside other tool calls.
 

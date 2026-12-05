@@ -12,6 +12,11 @@ export const UNAVAILABLE_TEXT =
 export const CANCELLED_TEXT =
   'User dismissed the questionnaire without submitting. No answers were recorded.';
 
+/** Program status message. Generic because Pi's status reports never carry model output. */
+export function blockedMessage(questionCount: number): string {
+  return `Answer ${questionCount} question${questionCount === 1 ? '' : 's'}`;
+}
+
 function describeSelections(selections: AnswerSelection[]): string {
   const picked = selections
     .filter((selection) => !selection.custom)

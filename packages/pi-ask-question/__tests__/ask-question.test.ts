@@ -1,3 +1,4 @@
+import { type Tool, validateToolArguments } from '@earendil-works/pi-ai';
 import type {
   ExtensionAPI,
   ExtensionToolContext,
@@ -5,8 +6,16 @@ import type {
   ToolDefinition
 } from '@earendil-works/pi-coding-agent';
 import { initTheme } from '@earendil-works/pi-coding-agent';
-import { type Component, type TUI, visibleWidth } from '@earendil-works/pi-tui';
-import { beforeAll, describe, expect, it } from 'vitest';
+import {
+  type Component,
+  type KeybindingsConfig,
+  KeybindingsManager,
+  setKeybindings,
+  type TUI,
+  TUI_KEYBINDINGS,
+  visibleWidth
+} from '@earendil-works/pi-tui';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import askQuestion from '../src/ask-question.js';
 import { type AskUserQuestionDetails, CANCELLED_TEXT, UNAVAILABLE_TEXT } from '../src/format.js';
 import type { AskUserQuestionInput, AskUserQuestionParams } from '../src/schema.js';
@@ -17,10 +26,16 @@ type AskTool = ToolDefinition<typeof AskUserQuestionParams, AskUserQuestionDetai
 const KEY = {
   enter: '\r',
   escape: '\u001b',
+  ctrlC: '\u0003',
   space: ' ',
   tab: '\t',
   down: '\u001b[B'
 };
+
+/** A keybindings manager like Pi's, with the user's overrides applied. */
+function keybindingsWith(overrides: KeybindingsConfig = {}): KeybindingsManager {
+  return new KeybindingsManager(TUI_KEYBINDINGS, overrides);
+}
 
 function loadTool(): AskTool {
   let captured: AskTool | undefined;
@@ -36,9 +51,11 @@ function loadTool(): AskTool {
 }
 
 /** Fake TUI context that exposes the mounted component for keyboard driving. */
-function tuiHarness() {
+function tuiHarness(keybindings: KeybindingsManager = keybindingsWith()) {
   let component: (Component & { handleInput?(data: string): void }) | undefined;
-  const tui = { requestRender: () => {} } as unknown as TUI;
+  let customOptions: unknown;
+  // Editor.render() reads the terminal height.
+  const tui = { requestRender: () => {}, terminal: { rows: 24 } } as unknown as TUI;
 
   const ctx = {
     mode: 'tui',
@@ -48,25 +65,39 @@ function tuiHarness() {
         factory: (
           tui: TUI,
           theme: Theme,
-          keybindings: unknown,
+          keybindings: KeybindingsManager,
           done: (result: unknown) => void
-        ) => Component
+        ) => Component,
+        options?: unknown
       ) =>
         new Promise((resolve) => {
-          component = factory(tui, plainTheme as unknown as Theme, {}, resolve);
+          customOptions = options;
+          component = factory(tui, plainTheme as unknown as Theme, keybindings, resolve);
         })
     }
   } as unknown as ExtensionToolContext;
 
   return {
     ctx,
+    get customOptions() {
+      return customOptions;
+    },
     send(...chunks: string[]) {
       for (const chunk of chunks) component?.handleInput?.(chunk);
     },
-    render(width = 100): string[] {
+    render(width = 100): readonly string[] {
       return component?.render(width) ?? [];
     }
   };
+}
+
+async function isSettled(promise: Promise<unknown>): Promise<boolean> {
+  let settled = false;
+  promise.then(() => {
+    settled = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  return settled;
 }
 
 function singleQuestion(): AskUserQuestionInput {
@@ -113,6 +144,11 @@ beforeAll(() => {
   initTheme('dark');
 });
 
+afterEach(() => {
+  // Pi's Editor reads the global keybindings; reset what a test remapped.
+  setKeybindings(keybindingsWith());
+});
+
 describe('registration', () => {
   it('registers a single sequential tool named ask_user_question', () => {
     const tool = loadTool();
@@ -137,12 +173,75 @@ describe('registration', () => {
   });
 });
 
+describe('schema under Pi 1.8 validation', () => {
+  const validate = (args: unknown) =>
+    validateToolArguments(loadTool() as unknown as Tool, {
+      type: 'toolCall',
+      id: 'call-schema',
+      name: 'ask_user_question',
+      arguments: args as never
+    });
+
+  it('accepts a valid call and coerces a string multiSelect flag', () => {
+    const input = singleQuestion();
+    input.questions[0].multiSelect = 'true' as unknown as boolean;
+
+    expect(validate(input).questions[0].multiSelect).toBe(true);
+  });
+
+  it('rejects calls that break the declared limits', () => {
+    const tooFewOptions = singleQuestion();
+    tooFewOptions.questions[0].options.pop();
+    expect(() => validate(tooFewOptions)).toThrow(/options/);
+
+    const longHeader = singleQuestion();
+    longHeader.questions[0].header = 'x'.repeat(17);
+    expect(() => validate(longHeader)).toThrow(/header/);
+
+    expect(() => validate({ questions: [] })).toThrow(/questions/);
+  });
+});
+
 describe('execute guards', () => {
   it('reports that no UI is available outside TUI mode', async () => {
     const tool = loadTool();
     const ctx = { mode: 'print' } as unknown as ExtensionToolContext;
 
     const result = await tool.execute('call-1', singleQuestion(), undefined, undefined, ctx);
+
+    expect(result.details).toEqual({ cancelled: true, answers: [], unavailable: true });
+    expect(result.content).toEqual([{ type: 'text', text: UNAVAILABLE_TEXT }]);
+  });
+
+  it('does not open a dialog in RPC mode, where custom() has no terminal', async () => {
+    const tool = loadTool();
+    let opened = false;
+    const ctx = {
+      mode: 'rpc',
+      hasUI: true,
+      ui: {
+        custom: async () => {
+          opened = true;
+          return undefined;
+        }
+      }
+    } as unknown as ExtensionToolContext;
+
+    const result = await tool.execute('call-rpc', singleQuestion(), undefined, undefined, ctx);
+
+    expect(opened).toBe(false);
+    expect(result.details).toEqual({ cancelled: true, answers: [], unavailable: true });
+  });
+
+  it('reports unavailable when the host resolves custom() without a result', async () => {
+    const tool = loadTool();
+    const ctx = {
+      mode: 'tui',
+      hasUI: true,
+      ui: { custom: async () => undefined }
+    } as unknown as ExtensionToolContext;
+
+    const result = await tool.execute('call-none', singleQuestion(), undefined, undefined, ctx);
 
     expect(result.details).toEqual({ cancelled: true, answers: [], unavailable: true });
     expect(result.content).toEqual([{ type: 'text', text: UNAVAILABLE_TEXT }]);
@@ -328,6 +427,187 @@ describe('mounted component rendering', () => {
     }
 
     harness.send(KEY.tab, KEY.escape);
+    await pending;
+  });
+});
+
+describe('program status', () => {
+  it('reports pi as blocked on a question while the dialog waits', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness();
+
+    const pending = tool.execute('call-10', twoQuestions(), undefined, undefined, harness.ctx);
+
+    // The message omits headers because status reports never carry model output.
+    expect(harness.customOptions).toEqual({
+      blocked: { kind: 'question', message: 'Answer 2 questions' }
+    });
+
+    harness.send(KEY.escape);
+    await pending;
+  });
+
+  it('uses the singular for one question', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness();
+
+    const pending = tool.execute('call-11', singleQuestion(), undefined, undefined, harness.ctx);
+
+    expect(harness.customOptions).toEqual({
+      blocked: { kind: 'question', message: 'Answer 1 question' }
+    });
+
+    harness.send(KEY.escape);
+    await pending;
+  });
+});
+
+describe('keybindings', () => {
+  it('lets Ctrl+C dismiss the dialog like Pi selectors, since tui.select.cancel includes it', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness();
+
+    const pending = tool.execute('call-12', singleQuestion(), undefined, undefined, harness.ctx);
+    harness.send(KEY.ctrlC);
+    const result = await pending;
+
+    expect(result.details).toEqual({ cancelled: true, answers: [] });
+  });
+
+  it('backs out of the free-text editor with the cancel key, then dismisses on the next', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness();
+
+    const pending = tool.execute('call-13', singleQuestion(), undefined, undefined, harness.ctx);
+    harness.send(KEY.down, KEY.down, KEY.enter, 'half typed');
+    expect(harness.render().join('\n')).toContain('Your answer:');
+
+    harness.send(KEY.ctrlC);
+    expect(harness.render().join('\n')).not.toContain('Your answer:');
+    expect(await isSettled(pending)).toBe(false);
+
+    harness.send(KEY.ctrlC);
+    const result = await pending;
+    expect(result.details).toEqual({ cancelled: true, answers: [] });
+  });
+
+  it('follows remapped tui.select keys instead of the defaults', async () => {
+    const keybindings = keybindingsWith({
+      'tui.select.up': 'ctrl+p',
+      'tui.select.down': 'ctrl+n',
+      'tui.select.confirm': 'ctrl+y',
+      'tui.select.cancel': 'ctrl+q'
+    });
+    const tool = loadTool();
+    const harness = tuiHarness(keybindings);
+
+    const pending = tool.execute('call-14', singleQuestion(), undefined, undefined, harness.ctx);
+
+    harness.send(KEY.down, KEY.enter, KEY.escape);
+    expect(await isSettled(pending)).toBe(false);
+
+    // Ctrl+N moves down, Ctrl+Y confirms.
+    harness.send('\u000e', '\u0019');
+    const result = await pending;
+
+    expect(result.details?.answers[0].selections).toEqual([
+      { index: 2, label: 'Rewrite', custom: false }
+    ]);
+  });
+
+  it('dismisses with a remapped cancel key', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness(keybindingsWith({ 'tui.select.cancel': 'ctrl+q' }));
+
+    const pending = tool.execute('call-15', singleQuestion(), undefined, undefined, harness.ctx);
+    harness.send(KEY.escape);
+    expect(await isSettled(pending)).toBe(false);
+
+    harness.send('\u0011');
+    expect((await pending).details?.cancelled).toBe(true);
+  });
+
+  it('names the configured keys in the help line', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness(
+      keybindingsWith({
+        'tui.select.up': 'ctrl+p',
+        'tui.select.down': 'ctrl+n',
+        'tui.select.confirm': 'ctrl+y',
+        'tui.select.cancel': 'ctrl+q'
+      })
+    );
+
+    const pending = tool.execute('call-16', singleQuestion(), undefined, undefined, harness.ctx);
+    const output = harness.render().join('\n');
+
+    expect(output).toContain('Ctrl+P/Ctrl+N navigate • Ctrl+Y select • Ctrl+Q cancel');
+    expect(output).not.toContain('Enter select');
+
+    harness.send('\u0011');
+    await pending;
+  });
+
+  it('leaves out the hint of an action the user unbound', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness(keybindingsWith({ 'tui.select.cancel': [] }));
+
+    const pending = tool.execute('call-17', singleQuestion(), undefined, undefined, harness.ctx);
+
+    expect(harness.render().join('\n')).toContain('↑↓ navigate • Enter select');
+    expect(harness.render().join('\n')).not.toContain('cancel');
+
+    harness.send(KEY.enter);
+    await pending;
+  });
+
+  it('still recognises Space and Tab sent as Kitty keyboard sequences', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness();
+
+    const pending = tool.execute('call-18', twoQuestions(), undefined, undefined, harness.ctx);
+    // CSI-u Tab, then Shift+Tab, back on question 1: Enter picks and advances. CSI-u Space
+    // toggles Lint, Enter confirms, Enter submits.
+    harness.send('\u001b[9u', '\u001b[9;2u', KEY.enter, '\u001b[32u', KEY.enter, KEY.enter);
+    const result = await pending;
+
+    expect(result.details?.cancelled).toBe(false);
+    expect(result.details?.answers.map((answer) => answer.selections[0].label)).toEqual([
+      'Incremental',
+      'Lint'
+    ]);
+  });
+});
+
+describe('free-text editor', () => {
+  it('keeps Unicode text typed or sent as Kitty printable sequences', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness();
+
+    const pending = tool.execute('call-19', singleQuestion(), undefined, undefined, harness.ctx);
+    // Open the free-text row, type a chunk of Unicode, then 'é' as CSI-u.
+    harness.send(KEY.down, KEY.down, KEY.enter, 'héllo 日本語 🎉', '\u001b[233u', KEY.enter);
+    const result = await pending;
+
+    expect(result.details?.answers[0].selections).toEqual([
+      { index: null, label: 'héllo 日本語 🎉é', custom: true }
+    ]);
+  });
+
+  it('keeps every line within the width while the editor is open', async () => {
+    const tool = loadTool();
+    const harness = tuiHarness();
+
+    const pending = tool.execute('call-20', singleQuestion(), undefined, undefined, harness.ctx);
+    harness.send(KEY.down, KEY.down, KEY.enter, '日本語 wide and long enough to wrap around');
+
+    for (const width of [12, 24, 48, 100]) {
+      for (const line of harness.render(width)) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+    }
+
+    harness.send(KEY.escape, KEY.escape);
     await pending;
   });
 });
