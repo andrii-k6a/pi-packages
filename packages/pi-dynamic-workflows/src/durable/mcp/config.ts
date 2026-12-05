@@ -1,14 +1,20 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   CONFIG_DIR_NAME,
   getAgentDir,
   getShellConfig,
-  type McpServerConfig
+  type McpServerConfig,
+  SHELL_COMMAND_ENV_VAR
 } from '@earendil-works/pi-coding-agent';
+import {
+  createMcpToolName,
+  isMcpServerOverride,
+  mcpNamespace,
+  validateMcpServerConfig
+} from '@earendil-works/pi-mcp';
 import { terminalInput } from '../../shared/terminal-text.js';
 
 /**
@@ -22,10 +28,11 @@ import { terminalInput } from '../../shared/terminal-text.js';
  */
 
 const SERVER_NAME = /^[A-Za-z0-9_-]+$/;
-const MAX_TOOL_NAME_LENGTH = 64;
 const COMMAND_TIMEOUT_MS = 10_000;
 const OVERRIDE_KEYS = ['enabled', 'exposure', 'toolExposure'];
 const EXPOSURES = ['codemode', 'deferred', 'direct', 'hidden'];
+/** Exposure aliases Pi accepts and replaces with the current name when it loads the config. */
+const EXPOSURE_ALIASES: Record<string, string> = { 'codemode-deferred': 'codemode' };
 
 /* ───────────────────────── workflows allowlist ───────────────────────── */
 
@@ -48,7 +55,7 @@ export function loadWorkflowMcpAllowlist(agentDir = getAgentDir()): WorkflowMcpA
   if (!existsSync(path)) return { servers: {} };
   let config: unknown;
   try {
-    config = JSON.parse(readFileSync(path, 'utf8'));
+    config = JSON.parse(stripBom(readFileSync(path, 'utf8')));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw allowlistError(path, `invalid JSON: ${text(message)}`);
@@ -115,10 +122,11 @@ export interface LoadedPiMcpServers {
 }
 
 /**
- * Pi's `loadMcpConfig` is internal to the coding agent, so this reads the documented format:
- * `mcpServers` in the agent directory and, for trusted projects, `<cwd>/.pi/mcp.json`; project
- * entries replace global ones, and a project entry with only `enabled`/`exposure`/`toolExposure`
- * overrides the global server of that name.
+ * Pi's `loadMcpConfig` is not exported, so this reads the documented format: `mcpServers` in the
+ * agent directory and, for trusted projects, `<cwd>/.pi/mcp.json`. Project entries replace global
+ * ones, and a project entry with only `enabled`/`exposure`/`toolExposure` overrides the global
+ * server of that name. Entries go through pi-mcp's `validateMcpServerConfig`, the validator Pi
+ * uses, plus Pi's `exposure`, `toolExposure` and project `auth` rules.
  */
 export function loadPiMcpServers(options: {
   agentDir: string;
@@ -137,7 +145,7 @@ function readPiMcpFile(path: string, scope: 'global' | 'project', state: LoadedP
   if (!existsSync(path)) return;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
+    parsed = JSON.parse(stripBom(readFileSync(path, 'utf8')));
   } catch {
     // JSON parser messages may quote credentials from the source file.
     state.errors.push(`${path}: unreadable or invalid JSON`);
@@ -147,8 +155,11 @@ function readPiMcpFile(path: string, scope: 'global' | 'project', state: LoadedP
     state.errors.push(`${path}: expected an object with an "mcpServers" object`);
     return;
   }
+  if (parsed.autoEnableCodemode !== undefined && typeof parsed.autoEnableCodemode !== 'boolean') {
+    state.errors.push(`${path}: autoEnableCodemode must be a boolean`);
+  }
   for (const [name, value] of Object.entries(parsed.mcpServers ?? {})) {
-    if (scope === 'project' && isRecord(value) && isOverride(value)) {
+    if (scope === 'project' && isRecord(value) && isMcpServerOverride(value)) {
       const base = state.servers.get(name);
       const extra = Object.keys(value).filter((key) => !OVERRIDE_KEYS.includes(key));
       if (!base) {
@@ -172,79 +183,65 @@ function readPiMcpFile(path: string, scope: 'global' | 'project', state: LoadedP
       continue;
     }
     const clash = [...state.servers.keys()].find(
-      (other) => other !== name && namespaceOf(other) === namespaceOf(name)
+      (other) => other !== name && mcpNamespace(other) === mcpNamespace(name)
     );
     if (clash) {
       state.errors.push(`${path}: server "${name}" conflicts with "${clash}"`);
+      continue;
+    }
+    // A repository must not choose where a stored provider credential is sent.
+    if (scope === 'project' && 'url' in config && config.auth) {
+      state.errors.push(`${path}: server "${name}": auth is only allowed in the global mcp.json`);
       continue;
     }
     state.servers.set(name, { name, config, source: path, scope });
   }
 }
 
-function isOverride(value: Record<string, unknown>): boolean {
-  return value.command === undefined && value.url === undefined && value.type === undefined;
+/** Resolves exposure aliases in `exposure` and `toolExposure`, as Pi does before validating. */
+function resolveExposureAliases(entry: Record<string, unknown>): Record<string, unknown> {
+  const resolve = (value: unknown) =>
+    typeof value === 'string' ? (EXPOSURE_ALIASES[value] ?? value) : value;
+  const resolved: Record<string, unknown> = { ...entry };
+  if (entry.exposure !== undefined) resolved.exposure = resolve(entry.exposure);
+  if (isRecord(entry.toolExposure)) {
+    resolved.toolExposure = Object.fromEntries(
+      Object.entries(entry.toolExposure).map(([tool, exposure]) => [tool, resolve(exposure)])
+    );
+  }
+  return resolved;
 }
 
-function namespaceOf(server: string): string {
-  return `mcp__${server.replace(/-/g, '_')}`;
-}
-
-/** Validates an entry the way Pi documents it; returns the entry, or a message naming the problem. */
-function validateServer(name: string, raw: unknown): McpServerConfig | string {
-  if (!SERVER_NAME.test(name))
-    return `invalid server name "${name}" (use letters, digits, "_" and "-")`;
-  if (!isRecord(raw)) return `server "${name}" must be an object`;
-  const value: Record<string, unknown> = { ...raw };
-  if (value.exposure === 'codemode-deferred') value.exposure = 'codemode';
-  const { type, exposure, enabled, timeout, toolExposure } = value;
+function exposureError(entry: Record<string, unknown>): string | undefined {
+  const { exposure, toolExposure } = entry;
+  const allowed = EXPOSURES.map((item) => `"${item}"`).join(', ');
   if (exposure !== undefined && !EXPOSURES.includes(exposure as string)) {
-    return `server "${name}": exposure must be one of ${EXPOSURES.map((item) => `"${item}"`).join(', ')}`;
+    return `exposure must be one of ${allowed}`;
   }
-  if (toolExposure !== undefined) {
-    if (!isRecord(toolExposure))
-      return `server "${name}": toolExposure must map tool names to exposures`;
-    for (const [tool, item] of Object.entries(toolExposure)) {
-      if (!EXPOSURES.includes(item as string)) {
-        return `server "${name}": toolExposure "${tool}" must be one of ${EXPOSURES.join(', ')}`;
-      }
+  if (toolExposure === undefined) return undefined;
+  if (!isRecord(toolExposure)) return 'toolExposure must map tool names to exposures';
+  for (const [tool, item] of Object.entries(toolExposure)) {
+    if (!EXPOSURES.includes(item as string)) {
+      return `toolExposure "${tool}" must be one of ${allowed}`;
     }
   }
-  if (enabled !== undefined && typeof enabled !== 'boolean') {
-    return `server "${name}": enabled must be a boolean`;
-  }
-  if (timeout !== undefined && (typeof timeout !== 'number' || !(timeout > 0))) {
-    return `server "${name}": timeout must be a positive number of seconds`;
-  }
-  if (type === 'sse') return `server "${name}": legacy SSE transport is not supported`;
-  if (
-    typeof value.url === 'string' &&
-    (type === undefined || type === 'http' || type === 'streamable-http')
-  ) {
-    if (!URL.canParse(value.url) || !/^https?:$/.test(new URL(value.url).protocol)) {
-      return `server "${name}": url must be an http or https URL`;
-    }
-    if (value.headers !== undefined && !isStringRecord(value.headers)) {
-      return `server "${name}": headers must map names to strings`;
-    }
-    return value as unknown as McpServerConfig;
-  }
-  if (typeof value.command === 'string' && (type === undefined || type === 'stdio')) {
-    if (
-      value.args !== undefined &&
-      !(Array.isArray(value.args) && value.args.every((arg) => typeof arg === 'string'))
-    ) {
-      return `server "${name}": args must be an array of strings`;
-    }
-    if (value.env !== undefined && !isStringRecord(value.env)) {
-      return `server "${name}": env must map names to strings`;
-    }
-    if (value.cwd !== undefined && typeof value.cwd !== 'string') {
-      return `server "${name}": cwd must be a string`;
-    }
-    return value as unknown as McpServerConfig;
-  }
-  return `server "${name}" needs either "command" (stdio) or "url" (streamable HTTP)`;
+  return undefined;
+}
+
+/**
+ * Validates an entry the way Pi does; returns the entry, or a message naming the problem. pi-mcp
+ * validates the shared fields, including the rejection of legacy SSE, and keeps the rest.
+ */
+function validateServer(name: string, raw: unknown): McpServerConfig | string {
+  const result = validateMcpServerConfig(name, isRecord(raw) ? resolveExposureAliases(raw) : raw, {
+    // Workflows never sign in with OAuth (see `unsupportedReason`), so a `cimd` entry is reported
+    // as unsupported, not invalid.
+    checkMetadataDocumentCallback: () => undefined
+  });
+  if (result.kind === 'invalid') return result.error;
+  const error = exposureError(result.config);
+  if (error) return `server "${name}": ${error}`;
+  return result.config as unknown as McpServerConfig;
 }
 
 /** Why workflows cannot connect to this server at all, if they cannot. */
@@ -268,6 +265,21 @@ export function expandHome(value: string): string {
 }
 
 /**
+ * Whether a stdio `command` holds arguments, such as `"npx -y foo"`, instead of one executable.
+ * cross-spawn quotes such a command as a single program name, so it fails on Windows as on other
+ * platforms, and the bridge refuses it everywhere for one outcome. Spaces in a real path
+ * (`C:\Program Files\nodejs\node.exe`) are fine, hence the file check, relative to `cwd`.
+ */
+export function commandHoldsArguments(
+  command: string,
+  args: readonly string[] | undefined,
+  cwd: string
+): boolean {
+  if (args?.length || !/\s/.test(command)) return false;
+  return !existsSync(resolve(cwd, expandHome(command)));
+}
+
+/**
  * Resolve an `env`/`headers` value as Pi does: a leading `!` runs the rest as a command and uses its
  * trimmed output; otherwise `${NAME}` and `$NAME` read the environment, `$$` and `$!` are literal.
  * Errors name the variable or setting, never the value or the command output.
@@ -278,21 +290,19 @@ export function resolveConfigValue(
   env: NodeJS.ProcessEnv = process.env
 ): string {
   if (config.startsWith('!')) {
-    const shell = getShellConfig();
-    const command = config.slice(1);
-    const result = spawnSync(
-      shell.shell,
-      shell.commandTransport === 'stdin' ? shell.args : [...shell.args, command],
-      {
+    const invocation = shellInvocation(config.slice(1), env);
+    const result =
+      invocation &&
+      spawnSync(invocation.file, invocation.args, {
         encoding: 'utf8',
         timeout: COMMAND_TIMEOUT_MS,
-        env,
-        stdio: ['pipe', 'pipe', 'ignore'],
-        ...(shell.commandTransport === 'stdin' ? { input: command } : {})
-      }
-    );
-    const output = result.stdout?.trim();
-    if (result.error || result.status !== 0 || !output) {
+        env: invocation.env,
+        stdio: [invocation.input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+        ...(invocation.input === undefined ? {} : { input: invocation.input })
+      });
+    const output = result?.stdout?.trim();
+    if (!result || result.error || result.status !== 0 || !output) {
       throw new Error(`${description}: the command did not produce a value`);
     }
     return output;
@@ -357,7 +367,8 @@ export async function resolveConfigValueAsync(
 }
 
 function runCommand(command: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  const shell = getShellConfig();
+  const invocation = shellInvocation(command, env);
+  if (!invocation) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     let output = '';
     let settled = false;
@@ -367,24 +378,62 @@ function runCommand(command: string, env: NodeJS.ProcessEnv): Promise<string | u
       clearTimeout(timer);
       resolve(value);
     };
-    const child = spawn(
-      shell.shell,
-      shell.commandTransport === 'stdin' ? shell.args : [...shell.args, command],
-      { env, stdio: ['pipe', 'pipe', 'ignore'] }
-    );
+    const child = spawn(invocation.file, invocation.args, {
+      env: invocation.env,
+      stdio: [invocation.input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'],
+      windowsHide: true
+    });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       finish(undefined);
     }, COMMAND_TIMEOUT_MS);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
       output += chunk;
     });
-    child.stdin.on('error', () => {});
+    child.stdin?.on('error', () => {});
     child.on('error', () => finish(undefined));
     child.on('close', (code) => finish(code === 0 ? output.trim() || undefined : undefined));
-    child.stdin.end(shell.commandTransport === 'stdin' ? command : undefined);
+    if (invocation.input !== undefined) child.stdin?.end(invocation.input);
   });
+}
+
+interface ShellInvocation {
+  file: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  /** Written to the shell's standard input; absent when the command travels another way. */
+  input?: string;
+}
+
+/**
+ * How Pi's shell receives a command, per `getShellConfig().commandTransport`: appended to its
+ * arguments (`argv`, the default), written to stdin (`stdin`), or set in `SHELL_COMMAND_ENV_VAR`
+ * (`env`; Git Bash on Windows, where appending the command fails). Pi's own variable wins over one
+ * in `env`. With no shell or an unknown transport the command is not run, because a value must not
+ * come from a command run in an unexpected way.
+ */
+function shellInvocation(command: string, env: NodeJS.ProcessEnv): ShellInvocation | undefined {
+  let shell: ReturnType<typeof getShellConfig>;
+  try {
+    shell = getShellConfig();
+  } catch {
+    return undefined;
+  }
+  switch (shell.commandTransport ?? 'argv') {
+    case 'argv':
+      return { file: shell.shell, args: [...shell.args, command], env };
+    case 'stdin':
+      return { file: shell.shell, args: [...shell.args], env, input: command };
+    case 'env':
+      return {
+        file: shell.shell,
+        args: [...shell.args],
+        env: { ...env, [SHELL_COMMAND_ENV_VAR]: command }
+      };
+    default:
+      return undefined;
+  }
 }
 
 export async function resolveHeaders(
@@ -407,10 +456,7 @@ export function mcpToolName(
   tool: string,
   isTaken: (name: string) => boolean = () => false
 ): string {
-  const name = `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, '_');
-  if (name.length <= MAX_TOOL_NAME_LENGTH && !isTaken(name)) return name;
-  const hash = createHash('sha256').update(`${server}\0${tool}`).digest('hex').slice(0, 8);
-  return `${name.slice(0, MAX_TOOL_NAME_LENGTH - hash.length - 1)}_${hash}`;
+  return createMcpToolName(server, tool, isTaken);
 }
 
 /** Name a complete server catalog before filtering it; every member of a collision gets a hash. */
@@ -461,8 +507,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isStringRecord(value: unknown): value is Record<string, string> {
-  return isRecord(value) && Object.values(value).every((entry) => typeof entry === 'string');
+/** Drops a UTF-8 byte order mark (Windows PowerShell 5.1 writes one), which JSON.parse rejects. */
+function stripBom(content: string): string {
+  return content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
 }
 
 function text(value: string): string {

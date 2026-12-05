@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
-import type { JsonValue } from '@earendil-works/chord';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
 import { createModels, type Models, type Usage } from '@earendil-works/pi-ai';
 import {
+  ConversationIdle,
+  ConversationTranscript,
   type ConversationView,
   type Cursor,
   createRegistry,
@@ -56,7 +58,7 @@ import type { WorkflowExtensionProvider, WorkflowProviderLease } from './provide
 import {
   attemptSnapshot,
   type FollowedTranscript,
-  followedTranscript,
+  followedView,
   queuedSteers,
   runIndex,
   transcriptItems,
@@ -95,7 +97,12 @@ import {
 } from './tasks/contracts.js';
 import { createWorkflowTasks } from './tasks/factory.js';
 import { outcomeMessage as outcomeError } from './tasks/outcome.js';
-import { acknowledgeUsage, offerUsage, reconcileUsage } from './usage-delivery.js';
+import {
+  type AppendWorkflowUsage,
+  acknowledgeUsage,
+  offerUsage,
+  reconcileUsage
+} from './usage-delivery.js';
 import { validateWorktree } from './worktree.js';
 
 const context = BACKGROUND_CONTEXT;
@@ -122,8 +129,12 @@ export interface WorkflowRunBinding {
   parentSessionFile?: string;
   /** Trust for the run's directory, not the calling session's. Booleans are for single-project hosts. */
   projectTrusted?: boolean | ((cwd: string) => boolean);
-  /** Parent tool-result destination, used to reconcile usage delivery across process crashes. */
-  usageDelivery?: { sessionFile: string; toolCallId: string };
+  /**
+   * Parent tool-result destination, used to reconcile usage delivery across process crashes.
+   * `attributeModels` splits model spend off the tool result. Set it only when the caller appends
+   * those entries itself through `settleDeliveries(sessionFile, append)`.
+   */
+  usageDelivery?: { sessionFile: string; toolCallId: string; attributeModels?: boolean };
   /** The workflow tool call's signal: cancelling it stops a run from opening. */
   signal?: AbortSignal;
 }
@@ -186,6 +197,8 @@ export type WorkflowAttemptOutcome =
       unreportedUsage: Usage;
       /** Acknowledge only after durably recording the usage; Pi tool results carry this receipt. */
       usageReceipt?: WorkflowUsageReceipt;
+      /** The part of `unreportedUsage` that stays on the tool result when model spend is split. */
+      toolUsage?: Usage;
       snapshot: WorkflowSnapshot;
     }
   | {
@@ -342,7 +355,7 @@ export class WorkflowHost {
       // Discard before releasing the lease, so another opener cannot race the cleanup.
       // A storage error has an uncertain commit outcome. Never discard a possibly admitted run.
       await open.close(!created && !open.sessionClosing);
-      if (open.sessionClosing && (await open.harness.closed).reason === 'failed') {
+      if (open.sessionClosing && (await open.harness.closed).kind === 'failed') {
         throw new Error(
           `Workflow storage failed (run ${runId}); inspect with /workflows ${runId} before resuming.`,
           { cause: error }
@@ -699,13 +712,49 @@ export class WorkflowHost {
     listener: (followed: FollowedTranscript) => void
   ): Promise<() => void> {
     const { conversation } = await this.#subagent(runId, conversationId);
-    const view = await conversation.viewState(context);
-    const unsubscribe = view.subscribe((value: ConversationView) =>
-      listener(followedTranscript(value))
+    // A view holds a bounded window of the transcript; the follower shows all of it (up to a cap).
+    const transcript = new ConversationTranscript((query, limit, ctx) =>
+      conversation.entries(query, limit, undefined, ctx)
     );
+    const watch = await conversation.watch(context);
+    let stopped = false;
+    const report = (error: unknown) =>
+      appendRunReport(this.runsRoot, runId, error, this.#now(), 'listener_error');
+    const stop = () => {
+      stopped = true;
+      watch.stop().catch(report);
+    };
+    // A throwing listener is reported and the follow goes on. Otherwise Pi Durable would end the
+    // watch with `listener_error`.
+    const deliver = async (view: ConversationView) => {
+      const followed = await followedView(transcript, view, context, MAX_TRANSCRIPT_ENTRIES);
+      if (stopped) return;
+      try {
+        listener(followed);
+      } catch (error) {
+        report(error);
+      }
+    };
+    try {
+      await deliver(watch.value);
+    } catch (error) {
+      // The first delivery failed, so there is nothing to follow: release the watch.
+      stop();
+      throw error;
+    }
+    watch.start(async (call) => {
+      if (call.kind !== 'value') return;
+      try {
+        await deliver(call.value);
+      } catch (error) {
+        report(error);
+      }
+    });
+    void watch.closed.then((end) => {
+      if (!stopped && end.kind === 'listener_error') report(end.error);
+    });
     return () => {
-      unsubscribe();
-      view.dispose();
+      if (!stopped) stop();
     };
   }
 
@@ -713,11 +762,20 @@ export class WorkflowHost {
   async steer(runId: string, conversationId: number, text: string): Promise<void> {
     const message = text.trim();
     if (!message) throw new Error('nothing to send');
-    const { open, conversation } = await this.#subagent(runId, conversationId);
-    // A steer sent to an idle conversation would start a new run that nobody waits for.
-    const live = await open.harness.snapshot(LiveDoc, conversationId as never, context);
-    if (!live?.run) throw new Error('this agent is not working right now');
-    await conversation.submit({ type: 'input', content: message, whenBusy: 'steer' }, context);
+    const { conversation } = await this.#subagent(runId, conversationId);
+    try {
+      // Rejecting an idle agent and queueing the steer are one step. A separate check could pass
+      // just as the agent finishes, and the steer would start a run nobody waits for.
+      await conversation.submit(
+        { type: 'input', content: message, whenBusy: 'steer', whenIdle: 'reject' },
+        context
+      );
+    } catch (error) {
+      if (error instanceof ConversationIdle) {
+        throw new Error('this agent is not working right now', { cause: error });
+      }
+      throw error;
+    }
   }
 
   /** Take back the steers a running subagent has not read yet. Returns their text, oldest first. */
@@ -824,23 +882,67 @@ export class WorkflowHost {
     });
   }
 
-  /** Pi calls this at turn_end, AFTER tool results have been appended (not at message_end). */
-  async settleDeliveries(sessionFile: string | undefined): Promise<void> {
+  /**
+   * Pi calls this at turn_end, AFTER tool results have been appended (not at message_end).
+   * `append` writes one model usage entry to that session. A split offer (`attributeModels`)
+   * needs it to complete. Without it, only the proven part is checkpointed.
+   */
+  async settleDeliveries(
+    sessionFile: string | undefined,
+    append?: AppendWorkflowUsage
+  ): Promise<void> {
     if (!sessionFile) return;
     await Promise.all(
       [...this.#open.values()]
         .filter((open) => open.offer && open.usageDelivery?.sessionFile === sessionFile)
-        .map(async (open) => {
-          try {
-            await open.offer;
-            await reconcileUsage(open.harness);
-          } catch (error) {
-            appendRunReport(this.runsRoot, open.runId, error, this.#now());
-          } finally {
-            await open.close();
-          }
+        .map((open) => {
+          open.settlingUsage ??= (async () => {
+            try {
+              await open.offer;
+              await reconcileUsage(
+                open.harness,
+                append &&
+                  ((record) => {
+                    if (open.isClosed()) throw new Error('Workflow usage destination is closing');
+                    append(record);
+                  })
+              );
+            } catch (error) {
+              appendRunReport(this.runsRoot, open.runId, error, this.#now());
+            } finally {
+              await open.close();
+            }
+          })();
+          return open.settlingUsage;
         })
     );
+  }
+
+  /**
+   * Finish deliveries left half done: the tool result is in the session, but the model entries
+   * never followed (killed before turn_end, or the settle failed). Only a pending receipt addressed
+   * to this session file is touched. Runs open here wait for their own turn_end, and runs locked
+   * by another process wait for a later start.
+   */
+  async recoverDeliveries(
+    sessionFile: string,
+    receipts: readonly WorkflowUsageReceipt[],
+    append: AppendWorkflowUsage
+  ): Promise<void> {
+    for (const { runId, id } of receipts) {
+      // A pruned run (or an id that is not one) has nothing to recover, and opening it would report
+      // the same failure at every start of the session.
+      if (!runExists(this.runsRoot, runId) || this.isActive(runId)) continue;
+      try {
+        await this.#read(runId, (open) =>
+          reconcileUsage(open.harness, append, { sessionFile, receiptId: id })
+        );
+      } catch (error) {
+        if (!(error instanceof WorkflowRunLockedError)) {
+          appendRunReport(this.runsRoot, runId, error, this.#now());
+        }
+      }
+    }
   }
 
   /** Close every open run without aborting it (quit, reload, session switch). */
@@ -921,9 +1023,11 @@ export class WorkflowHost {
             },
             env: ({ cwd }) => env(cwd ?? process.cwd()),
             ...(this.#options.now ? { now: this.#options.now } : {}),
-            onReport: (error) => {
-              appendRunReport(this.runsRoot, runId, error, this.#now());
-              this.#options.onReport?.(error);
+            // Pi Durable reports a `kind` and the `error`. The log keeps both; the host's callback
+            // receives only the error.
+            onReport: (report) => {
+              appendRunReport(this.runsRoot, runId, report.error, this.#now(), report.kind);
+              this.#options.onReport?.(report.error);
             }
           },
           context
@@ -940,7 +1044,17 @@ export class WorkflowHost {
       }
 
       const open = ownOpenRun(
-        { runId, harness, registry, extras, tasks, usageDelivery: binding?.usageDelivery },
+        {
+          runId,
+          harness,
+          registry,
+          extras,
+          tasks,
+          usageDelivery: binding?.usageDelivery && {
+            ...binding.usageDelivery,
+            catalog: binding.models
+          }
+        },
         {
           writeIndex: (open) => this.#writeIndex(open),
           report: (error) => appendRunReport(this.runsRoot, runId, error, this.#now()),
@@ -1062,7 +1176,7 @@ export class WorkflowHost {
       () => open.lastSnapshot ?? emptySnapshot(open.runId)
     );
     const error =
-      end?.reason === 'failed'
+      end?.kind === 'failed'
         ? `Pi Durable session failed: ${end.error instanceof Error ? end.error.message : String(end.error)}; reopen the run to recover from committed state`
         : 'the workflow run was interrupted before it finished';
     return {
@@ -1100,6 +1214,7 @@ export class WorkflowHost {
         phases: outcome.result.phases,
         unreportedUsage: offer.usage,
         ...(offer.receipt ? { usageReceipt: offer.receipt } : {}),
+        ...(offer.toolUsage ? { toolUsage: offer.toolUsage } : {}),
         snapshot
       };
     }

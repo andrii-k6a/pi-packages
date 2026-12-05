@@ -10,11 +10,11 @@ import {
   fauxProvider,
   fauxText,
   fauxToolCall,
-  type TranscriptContext,
-  Type
+  type TranscriptContext
 } from '@earendil-works/pi-ai';
 import { defineExtension, defineTool, section } from '@earendil-works/pi-durable';
 import { StdioTransport } from '@earendil-works/pi-mcp';
+import { Type } from 'typebox';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import { WorkflowHost, type WorkflowRunBinding } from '../../../src/durable/host.js';
 import { mcpToolNames, type WorkflowMcpAllowlist } from '../../../src/durable/mcp/config.js';
@@ -217,6 +217,23 @@ test('subagents call approved MCP tools; unapproved, Pi-hidden, and unlisted too
   assert.equal(existsSync(join(directory, 'other.log')), false);
   // Closing the run released the connection, which stopped the server.
   await until(() => serverLog().includes('exit'));
+});
+
+test('a stateless-only stdio server is usable in a run, started again with 2026-07-28', async () => {
+  await writePiConfig({ fake: fake({ env: { MCP_LOG: log, MCP_MODE: 'stateless-exit' } }) });
+  respond(({ results }) =>
+    results.length === 0 ? call('mcp__fake__echo', { text: 'hi' }) : say(results[0])
+  );
+  const runs = host({ servers: { fake: { tools: ['echo'] } } });
+  const handle = await runs.start({ script: ONE_AGENT, cwd }, binding());
+  const outcome = await handle.wait();
+  await handle.close();
+
+  assert.equal(outcome.status, 'completed');
+  if (outcome.status === 'completed') assert.equal(outcome.value, 'mcp__fake__echo:echo: hi');
+  assert.ok(outcome.snapshot.logs.includes('mcp fake: 1 of 5 tool(s) available'));
+  assert.equal(serverLog().filter((line) => line === 'spawn').length, 2);
+  assert.ok(serverLog().includes('via 2026-07-28'));
 });
 
 test('a failing MCP result is an error result for the model, not a failed subagent', async () => {

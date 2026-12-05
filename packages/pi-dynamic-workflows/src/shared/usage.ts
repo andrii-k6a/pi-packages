@@ -8,6 +8,7 @@ type UsageLike = {
   cacheWrite?: unknown;
   cacheWrite1h?: unknown;
   reasoning?: unknown;
+  imageOutput?: unknown;
   totalTokens?: unknown;
   cost?: {
     input?: unknown;
@@ -45,6 +46,9 @@ export function addUsage(a: UsageLike, b: UsageLike): Usage {
     ...(a.reasoning !== undefined || b.reasoning !== undefined
       ? { reasoning: finite(a.reasoning) + finite(b.reasoning) }
       : {}),
+    ...(a.imageOutput !== undefined || b.imageOutput !== undefined
+      ? { imageOutput: finite(a.imageOutput) + finite(b.imageOutput) }
+      : {}),
     totalTokens: finite(a.totalTokens) + finite(b.totalTokens),
     cost: {
       input: finite(a.cost?.input) + finite(b.cost?.input),
@@ -68,6 +72,7 @@ export function subtractUsage(a: UsageLike, b: UsageLike): Usage {
       ? { cacheWrite1h: minus(a.cacheWrite1h, b.cacheWrite1h) }
       : {}),
     ...(a.reasoning !== undefined ? { reasoning: minus(a.reasoning, b.reasoning) } : {}),
+    ...(a.imageOutput !== undefined ? { imageOutput: minus(a.imageOutput, b.imageOutput) } : {}),
     totalTokens: minus(a.totalTokens, b.totalTokens),
     cost: {
       input: minus(a.cost?.input, b.cost?.input),
@@ -87,9 +92,18 @@ export function hasUsage(usage: UsageLike): boolean {
     finite(usage.cacheWrite) > 0 ||
     finite(usage.cacheWrite1h) > 0 ||
     finite(usage.reasoning) > 0 ||
+    finite(usage.imageOutput) > 0 ||
     finite(usage.totalTokens) > 0 ||
     finite(usage.cost?.total) > 0
   );
+}
+
+/**
+ * A plain copy of the counters, without `cost.totalFromProvider`: Pi Durable keeps that flag from a
+ * bucket's first response only, so a sum cannot prove it.
+ */
+export function copyUsage(usage: UsageLike): Usage {
+  return subtractUsage(usage, {});
 }
 
 /**

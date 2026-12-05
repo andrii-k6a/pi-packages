@@ -1,4 +1,4 @@
-import type { JsonValue } from '@earendil-works/chord';
+import type { JsonValue } from '@earendil-works/chord/json';
 import type { Extension } from '@earendil-works/pi-durable';
 import type { TSchema } from 'typebox';
 import { canonicalJson, createOutputExtension } from '../subagent.js';

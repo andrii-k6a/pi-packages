@@ -10,7 +10,7 @@ import {
   truncateToWidth
 } from '@earendil-works/pi-tui';
 import type { WorkflowProfile } from '../../profiles/contracts.js';
-import { terminalInput } from '../../shared/terminal-text.js';
+import { terminalInput, terminalInputChunk } from '../../shared/terminal-text.js';
 import { type ScopedModelRoute, scopedThinkingLevelFor } from './choices.js';
 
 export type ProfileEditor = Partial<WorkflowProfile>;
@@ -85,7 +85,10 @@ export class WorkflowProfileWizard implements Focusable {
         this.#goBack();
         return;
       }
-      this.#input.handleInput(data);
+      const cleaned = terminalInputChunk(data);
+      if (cleaned !== '') this.#input.handleInput(cleaned);
+      // Fallback for what one chunk cannot show, such as a paste split across chunks.
+      // `setValue` moves the cursor to the end, so this must stay the exception.
       const sanitized = terminalInput(this.#input.getValue());
       if (sanitized !== this.#input.getValue()) this.#input.setValue(sanitized);
       this.#refresh();
@@ -215,6 +218,7 @@ export class WorkflowProfileWizard implements Focusable {
     this.#input = new Input();
     this.#input.onSubmit = () => this.#submitTextStep();
     this.#input.onEscape = () => this.done(undefined);
+    // `setValue` puts the cursor after the prefilled text, so typing continues it.
     this.#input.setValue(step === 'name' ? this.#name : this.#description);
     this.#input.focused = this.#focused && this.#isTextStep();
   }

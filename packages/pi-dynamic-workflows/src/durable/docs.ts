@@ -1,6 +1,6 @@
-import type { JsonRepresentation, JsonValue } from '@earendil-works/chord';
+import type { JsonRepresentation, JsonValue } from '@earendil-works/chord/json';
 import type { ModelThinkingLevel, Usage } from '@earendil-works/pi-ai';
-import { defineDoc, defineDocFamily } from '@earendil-works/pi-durable';
+import { defineDoc, defineDocFamily, type UsageState } from '@earendil-works/pi-durable';
 import type {
   WorkflowAgentStatus,
   WorkflowAttemptStatus,
@@ -17,6 +17,15 @@ export type StoredUsage = JsonRepresentation<Usage>;
  * Durable document model of one workflow run. Every document lives in the run's own Pi Durable
  * Session and changes only in commits, together with the task transitions they describe.
  */
+
+// Pi Durable requires each document to say when a change is stored as a complete base instead of a
+// delta (`checkpointWhen`), which bounds replay. Small, rarely written documents are always stored
+// whole. The attempt document grows with every agent row and log line, so it stores a base every
+// `ATTEMPT_BASE_EVERY` deltas.
+const ALWAYS_BASE = () => true;
+const NEVER_BASE = () => false;
+/** Deltas between complete bases of an attempt document. */
+export const ATTEMPT_BASE_EVERY = 64;
 
 /** Provider-qualified model and thinking level a subagent runs with. */
 export type WorkflowRoute = {
@@ -43,6 +52,7 @@ export const WorkflowRunDoc = defineDoc<WorkflowRunState>({
   kind: 'workflow.run',
   version: 1,
   scope: 'session',
+  checkpointWhen: ALWAYS_BASE,
   initial: () => ({
     version: 1,
     runId: '',
@@ -68,6 +78,8 @@ export const WorkflowPromptContextDoc = defineDoc<WorkflowPromptContextState>({
   kind: 'workflow.prompt-context',
   version: 1,
   scope: 'session',
+  // Written once, with the run's identity; its files can be large, so a later change stays a delta.
+  checkpointWhen: NEVER_BASE,
   initial: () => ({ contextFiles: [], skills: '', append: '' })
 });
 
@@ -136,6 +148,7 @@ export const WorkflowAttemptDoc = defineDocFamily<WorkflowAttemptState, Workflow
   version: 1,
   scope: 'session',
   family: true,
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= ATTEMPT_BASE_EVERY,
   initial: (seed) => ({
     number: seed.number,
     taskId: seed.taskId,
@@ -148,6 +161,9 @@ export const WorkflowAttemptDoc = defineDocFamily<WorkflowAttemptState, Workflow
   })
 });
 
+/** Spend of one model, attributed to it by name. */
+export type WorkflowModelUsage = { provider: string; model: string; usage: StoredUsage };
+
 /** An offer of usage, committed before returning it but acknowledged only after delivery. */
 export type WorkflowUsageDelivery = {
   id: string;
@@ -156,15 +172,26 @@ export type WorkflowUsageDelivery = {
   total: StoredUsage;
   sessionFile?: string;
   toolCallId?: string;
+  /** Per-bucket ledger at offer time. Absent when the run has only an aggregate baseline. */
+  buckets?: UsageState;
+  /** `usage` divided into model entries and the part that stays on the tool result. */
+  split?: { models: WorkflowModelUsage[]; toolUsage: StoredUsage };
 };
 
 /** Acknowledged spend plus an outstanding offer that can be reconciled after a crash. */
-export type WorkflowBillingState = { reported: StoredUsage; pending?: WorkflowUsageDelivery };
+export type WorkflowBillingState = {
+  reported: StoredUsage;
+  /** Delivered ledger per bucket. Absent when only the aggregate `reported` is known. */
+  reportedBuckets?: UsageState;
+  pending?: WorkflowUsageDelivery;
+};
 
 export const WorkflowBillingDoc = defineDoc<WorkflowBillingState>({
   kind: 'workflow.billing',
   version: 1,
   scope: 'session',
+  // Two small writes per delivery; always whole, so reading spend never replays a chain.
+  checkpointWhen: ALWAYS_BASE,
   initial: () => ({
     reported: {
       input: 0,
@@ -186,6 +213,7 @@ export const WorkflowOutputDoc = defineDoc<WorkflowOutputState>({
   scope: 'conversation',
   history: 'latest',
   fork: 'initial',
+  checkpointWhen: ALWAYS_BASE,
   initial: () => ({ set: false, value: null })
 });
 
@@ -205,6 +233,7 @@ export const WorkflowPauseDoc = defineDoc<WorkflowPauseState>({
   scope: 'conversation',
   history: 'latest',
   fork: 'initial',
+  checkpointWhen: ALWAYS_BASE,
   initial: () => ({ paused: false, cancelled: false, message: '' })
 });
 

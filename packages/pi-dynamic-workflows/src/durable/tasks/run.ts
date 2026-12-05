@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { Context, Draft, JsonValue } from '@earendil-works/chord';
+import type { Context } from '@earendil-works/chord/context';
+import type { Draft } from '@earendil-works/chord/delta';
+import type { JsonValue } from '@earendil-works/chord/json';
 import type { Usage } from '@earendil-works/pi-ai';
 import {
   type Cursor,

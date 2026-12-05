@@ -28,7 +28,7 @@ function setup(run: WorkflowRunIndex) {
   > = {
     registerTool: vi.fn(),
     registerCommand: vi.fn(),
-    getActiveTools: vi.fn(() => ['workflow']),
+    getActiveTools: vi.fn(() => []),
     setActiveTools: vi.fn(),
     on: vi.fn((event: string, handler: unknown) => {
       handlers.set(event, handler);
@@ -52,7 +52,11 @@ function setup(run: WorkflowRunIndex) {
           cwd: run.cwd,
           hasUI,
           ui: { notify },
-          sessionManager: { getSessionId: () => 'test', getEntries: () => [] }
+          sessionManager: {
+            getSessionId: () => 'test',
+            getSessionFile: () => undefined,
+            getEntries: () => []
+          }
         }
       );
     }
@@ -98,6 +102,14 @@ test('the extension registers the built-in review command alongside its existing
     vi.mocked(pi.registerCommand).mock.calls.map(([name]) => name),
     ['code-review', 'workflow-profiles', 'workflows']
   );
+});
+
+// Pi restores the tool loadout from the session, so a branch without the tool stays without it.
+test('session start leaves the active tools to Pi', async () => {
+  const mocked = setup(interrupted);
+  await mocked.start();
+  assert.equal(vi.mocked(mocked.pi.getActiveTools).mock.calls.length, 0);
+  assert.equal(vi.mocked(mocked.pi.setActiveTools).mock.calls.length, 0);
 });
 
 test('startup without UI does not emit an interrupted workflow notification', async () => {

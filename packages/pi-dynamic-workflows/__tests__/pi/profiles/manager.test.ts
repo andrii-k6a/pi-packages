@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
-import { renderFakeCursor, type TUI } from '@earendil-works/pi-tui';
+import {
+  getKeybindings,
+  type Keybinding,
+  renderFakeCursor,
+  type TUI
+} from '@earendil-works/pi-tui';
 import { test } from 'vitest';
 import {
   nextProfileIndex,
@@ -18,7 +23,12 @@ import {
   saveWorkflowProfileConfig
 } from '../../../src/profiles/config.js';
 
-function model(provider: string, id: string, reasoning = true) {
+function model(
+  provider: string,
+  id: string,
+  reasoning = true,
+  thinkingLevelMap?: Record<string, string | null>
+) {
   return {
     provider,
     id,
@@ -29,7 +39,8 @@ function model(provider: string, id: string, reasoning = true) {
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 1,
-    maxTokens: 1
+    maxTokens: 1,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {})
   };
 }
 
@@ -156,6 +167,25 @@ function mockContext(options: MockContextOptions = {}) {
   };
 }
 
+/**
+ * Raw terminal input for a Pi editor action, picked from `candidates` through the live
+ * keybindings, so a remapped default fails loudly.
+ */
+function inputFor(action: Keybinding, candidates: readonly string[]): string {
+  const data = candidates.find((candidate) => getKeybindings().matches(candidate, action));
+  if (data === undefined) throw new Error(`No known key sequence is bound to ${action}`);
+  return data;
+}
+
+/** Replaces a text step's prefilled value. The cursor starts after it, so clear from line start. */
+function replaceTextStepValue(component: { handleInput(data: string): void }, value: string): void {
+  component.handleInput(
+    inputFor('tui.editor.cursorLineStart', ['\u0001', '\u001b[H', '\u001b[1~'])
+  );
+  component.handleInput(inputFor('tui.editor.deleteToLineEnd', ['\u000b']));
+  component.handleInput(value);
+}
+
 function driveWorkflowProfileWizard(
   component: { handleInput(data: string): void; render?(width: number): string[] },
   options: MockContextOptions,
@@ -163,10 +193,7 @@ function driveWorkflowProfileWizard(
 ): void {
   for (let step = 0; step < 2; step++) {
     const input = options.inputs?.shift();
-    if (input !== undefined) {
-      component.handleInput('\u000b');
-      component.handleInput(input);
-    }
+    if (input !== undefined) replaceTextStepValue(component, input);
     component.handleInput('\r');
   }
 
@@ -377,6 +404,76 @@ test('profile wizard removes controls from bracketed paste before rendering', ()
     assert.equal(rendered.includes(control), false);
   }
   assert.match(rendered, /safename/);
+});
+
+/** Opens the wizard on an existing profile, drives it to its end, and returns the saved name. */
+function editProfileName(drive: (wizard: WorkflowProfileWizard) => void): string | undefined {
+  let saved: { name: string } | undefined;
+  const wizard = new WorkflowProfileWizard(
+    { requestRender() {} } as TUI,
+    profileTheme(),
+    [model('active', 'fast')] as never,
+    [],
+    'active',
+    'fast',
+    'medium',
+    { name: 'fast', description: 'Quick', model: 'fast', thinkingLevel: 'low' },
+    () => {},
+    (profile) => {
+      saved = profile;
+    }
+  );
+  drive(wizard);
+  for (let step = 0; step < 5; step++) wizard.handleInput('\r');
+  return saved?.name;
+}
+
+const CURSOR_LEFT = ['\u001b[D', '\u001bOD', '\u0002'];
+
+test('profile wizard continues a prefilled name from its end', () => {
+  // The cursor starts after the prefilled text, so typing extends it.
+  assert.equal(
+    editProfileName((wizard) => wizard.handleInput('er')),
+    'faster'
+  );
+});
+
+test('profile wizard keeps typing where the cursor is after a paste is cleaned', () => {
+  const left = inputFor('tui.editor.cursorLeft', CURSOR_LEFT);
+  const name = editProfileName((wizard) => {
+    wizard.handleInput(left);
+    wizard.handleInput(left);
+    wizard.handleInput('\u001b[200~X\u001b]8;;https://example.test\u0007Y\r\n\t\u001b[201~');
+    wizard.handleInput('Z');
+  });
+
+  // The paste lost its link and line break, kept its widened tab, and Z went right after it.
+  assert.equal(name, 'faXY    Zst');
+});
+
+test('profile wizard keeps typing where the cursor is after a stripped character', () => {
+  const left = inputFor('tui.editor.cursorLeft', CURSOR_LEFT);
+  const name = editProfileName((wizard) => {
+    wizard.handleInput(left);
+    wizard.handleInput(left);
+    wizard.handleInput('\u202e');
+    wizard.handleInput('Z');
+  });
+
+  assert.equal(name, 'faZst');
+});
+
+test('profile wizard still strips controls from a paste split across chunks', () => {
+  const left = inputFor('tui.editor.cursorLeft', CURSOR_LEFT);
+  const name = editProfileName((wizard) => {
+    wizard.handleInput(left);
+    wizard.handleInput('\u001b[200~X\u001b]8;;');
+    wizard.handleInput('https://example.test\u0007Y\u001b[201~');
+  });
+
+  // No single chunk holds this paste, so only the fallback cleans it. Whatever it does to the
+  // cursor, the value must be free of controls and keep the pasted text.
+  assert.equal(name, 'fasXYt');
 });
 
 test('profile wizard renders each step in the shared full-width dialog', () => {
@@ -611,6 +708,89 @@ test('profile manager only offers and saves a session-scoped thinking level pin'
         thinkingLevel: 'low'
       }
     ]);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+});
+
+const BASE_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high'];
+
+test('profile manager offers xhigh and max only to models that map them', async () => {
+  const directory = temporaryDirectory();
+  const mapped = model('active', 'deep', true, { xhigh: 'xhigh', max: 'max' });
+  const plain = model('other', 'plain');
+  const deep = mockContext({
+    actions: ['new'],
+    models: [mapped, plain],
+    activeModel: mapped,
+    inputs: ['deep', 'Deliberate review'],
+    selects: ['Use active session provider (active)', 'deep', 'max']
+  });
+  const basic = mockContext({
+    actions: ['new'],
+    models: [mapped, plain],
+    activeModel: mapped,
+    inputs: ['basic', 'Plain review'],
+    selects: ['other', 'plain', 'high']
+  });
+
+  try {
+    await openWorkflowProfileManager(deep.ctx, directory);
+    await openWorkflowProfileManager(basic.ctx, directory);
+
+    assert.deepEqual(deep.wizardOptionLabels[2], [...BASE_THINKING_LEVELS, 'xhigh', 'max']);
+    assert.deepEqual(basic.wizardOptionLabels[2], BASE_THINKING_LEVELS);
+    assert.deepEqual(
+      loadWorkflowProfiles(directory).map(({ name, thinkingLevel }) => [name, thinkingLevel]),
+      [
+        ['deep', 'max'],
+        ['basic', 'high']
+      ]
+    );
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+});
+
+test('profile manager honors a session-scoped max pin only on a model that maps it', async () => {
+  const directory = temporaryDirectory();
+  const mapped = model('active', 'deep', true, { max: 'max' });
+  const unmapped = model('other', 'plain');
+  const pinned = mockContext({
+    actions: ['new'],
+    models: [mapped],
+    activeModel: mapped,
+    scopedModels: [{ model: mapped, thinkingLevel: 'max' }],
+    inputs: ['deep', 'Deliberate review'],
+    selects: ['Use active session provider (active)', 'deep', 'max']
+  });
+  const rejected = mockContext({
+    actions: ['new'],
+    models: [unmapped],
+    activeModel: unmapped,
+    scopedModels: [{ model: unmapped, thinkingLevel: 'max' }],
+    inputs: ['plain', 'Plain review'],
+    selects: ['Use active session provider (other)', 'plain']
+  });
+
+  try {
+    await openWorkflowProfileManager(pinned.ctx, directory);
+    assert.deepEqual(pinned.wizardOptionLabels[2], ['max']);
+    assert.deepEqual(
+      loadWorkflowProfiles(directory).map(({ name, thinkingLevel }) => [name, thinkingLevel]),
+      [['deep', 'max']]
+    );
+
+    await openWorkflowProfileManager(rejected.ctx, directory);
+    assert.equal(rejected.reloads, 0);
+    assert.deepEqual(rejected.notifications, [
+      {
+        message:
+          'The session-scoped thinking level is unsupported by the selected model; profile was not saved',
+        type: 'error'
+      }
+    ]);
+    assert.equal(loadWorkflowProfiles(directory).length, 1);
   } finally {
     rmSync(directory, { recursive: true });
   }

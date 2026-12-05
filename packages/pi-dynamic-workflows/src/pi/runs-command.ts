@@ -30,6 +30,7 @@ import type { WorkflowRunIndex } from '../durable/store.js';
 import {
   terminalLine as sanitize,
   terminalInput,
+  terminalInputChunk,
   terminalMultiline
 } from '../shared/terminal-text.js';
 import { diagnosticText, workflowFailureSummary } from '../workflow/diagnostics.js';
@@ -234,7 +235,10 @@ export class WorkflowRunsBrowser implements Focusable {
   handleInput(data: string): void {
     if (this.#editing) return;
     if (this.#compose) {
-      this.#compose.handleInput(data);
+      const cleaned = terminalInputChunk(data);
+      if (cleaned !== '') this.#compose.handleInput(cleaned);
+      // Fallback for what one chunk cannot show, such as a paste split across chunks.
+      // `setValue` moves the cursor to the end, so this must stay the exception.
       if (this.#compose) {
         const value = this.#compose.getValue();
         if (terminalInput(value) !== value) this.#compose.setValue(terminalInput(value));

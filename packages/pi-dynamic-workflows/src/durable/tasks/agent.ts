@@ -1,4 +1,6 @@
-import type { Context, Draft, JsonValue } from '@earendil-works/chord';
+import type { Context } from '@earendil-works/chord/context';
+import type { Draft } from '@earendil-works/chord/delta';
+import type { JsonValue } from '@earendil-works/chord/json';
 import {
   AssistantEntry,
   type ConversationId,

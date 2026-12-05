@@ -1,4 +1,4 @@
-import type { JsonValue } from '@earendil-works/chord';
+import type { JsonValue } from '@earendil-works/chord/json';
 
 /** Convert cross-realm values to plain host JSON; retain JSON.stringify's validation/errors. */
 export function jsonValue(value: unknown): JsonValue {

@@ -132,7 +132,7 @@ test('liveActivity describes generation, retries, compaction, and tools', () => 
   );
   assert.equal(
     liveActivity({
-      compactions: [{ taskId: 1 as never, reason: 'threshold', blocking: true, attempt: 1 }]
+      compactions: [{ taskId: 1 as never, trigger: 'threshold', blocking: true, attempt: 1 }]
     }),
     'compacting context'
   );
@@ -185,7 +185,7 @@ test('compaction failures remain visible for finished agents without hiding curr
   const failure: LiveState = {
     compactionFailure: {
       taskId: 99 as never,
-      reason: 'threshold',
+      trigger: 'threshold',
       error: 'summary provider unavailable'
     }
   };

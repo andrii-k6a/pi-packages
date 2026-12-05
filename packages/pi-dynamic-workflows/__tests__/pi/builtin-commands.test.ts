@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
-import type { JsonValue } from '@earendil-works/chord';
+import type { JsonValue } from '@earendil-works/chord/json';
 import {
   createModels,
   fauxAssistantMessage,
@@ -355,14 +355,16 @@ test('slash cancellation after admission aborts and closes the run instead of de
 
 test('a failure to persist command initiation prevents background launch', async () => {
   const parents = join(directory, 'parents');
-  await rm(parents, { recursive: true });
+  // Pi creates the session directory on first persist, so it may not exist yet.
+  await rm(parents, { recursive: true, force: true });
   await writeFile(parents, 'not a directory');
   await writeFile(join(cwd, filename), 'const value = 2;\n');
 
   await command.handler('', ctx);
   assert.equal(host.list().length, 0);
   const [message, tone] = vi.mocked(ctx.ui.notify).mock.calls[0];
-  assert.match(message, /ENOTDIR/);
+  // mkdir over a file reports EEXIST or ENOTDIR.
+  assert.match(message, /ENOTDIR|EEXIST/);
   assert.equal(tone, 'error');
 });
 

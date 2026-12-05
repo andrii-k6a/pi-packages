@@ -3,6 +3,7 @@ import type { Usage } from '@earendil-works/pi-ai';
 import { test } from 'vitest';
 import {
   addUsage,
+  copyUsage,
   emptyUsage,
   hasUsage,
   subtractUsage,
@@ -107,4 +108,27 @@ test('sumUsageState adds every model and tool bucket and ignores malformed bucke
     cost: { input: 1.1, output: 0.30000000000000004, cacheRead: 0, cacheWrite: 0, total: 2.25 }
   });
   assert.deepEqual(sumUsageState(undefined), emptyUsage());
+});
+
+test('imageOutput is a subset counter that sums and subtracts, and totalFromProvider is never carried', () => {
+  const image: Usage = {
+    ...usage(10, 40),
+    imageOutput: 30,
+    cost: { ...usage(10, 40).cost, totalFromProvider: true }
+  };
+  const text = usage(1, 2);
+
+  const sum = addUsage(text, image);
+  assert.equal(sum.output, 42);
+  assert.equal(sum.imageOutput, 30);
+  assert.equal(subtractUsage(sum, text).imageOutput, 30);
+  assert.equal(subtractUsage(text, sum).imageOutput, undefined);
+  assert.equal(hasUsage({ ...emptyUsage(), imageOutput: 1 }), true);
+  // Pi Durable keeps a bucket's first response flag, so a sum cannot prove billed provenance.
+  assert.equal(sum.cost.totalFromProvider, undefined);
+  assert.equal(copyUsage(image).cost.totalFromProvider, undefined);
+  assert.equal(
+    sumUsageState({ models: { 'faux/a': image }, tools: {} }).cost.totalFromProvider,
+    undefined
+  );
 });

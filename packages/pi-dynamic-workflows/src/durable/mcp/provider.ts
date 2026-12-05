@@ -10,14 +10,19 @@ import {
 import {
   McpAuthRequiredError,
   McpClient,
+  McpInitializeRejectedError,
+  type McpProtocolMode,
+  McpTimeoutError,
   type Tool as McpTool,
   type McpTransport,
+  mcpNamespace,
+  mcpServerSummary,
+  STATELESS_PROTOCOL_VERSION,
   StdioTransport,
   StreamableHttpTransport,
   toLlmContent
 } from '@earendil-works/pi-mcp';
-import { Type } from 'typebox';
-import { terminalLine } from '../../shared/terminal-text.js';
+import { terminalLine, terminalMultiline } from '../../shared/terminal-text.js';
 import { ownInternalExtension } from '../extension-admission.js';
 import type {
   WorkflowExtensionProvider,
@@ -25,6 +30,7 @@ import type {
   WorkflowProviderLease
 } from '../providers.js';
 import {
+  commandHoldsArguments,
   createToolMatcher,
   expandHome,
   isHiddenByPi,
@@ -38,8 +44,14 @@ import {
 
 export const MCP_EXTENSION_PREFIX = 'workflow.mcp.';
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+/**
+ * Bounds `server/discover` on a stdio server restarted after it rejected `initialize`, so a legacy
+ * server that ignores the request cannot hold the run up. Same bound as Pi.
+ */
+const RESTART_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_REQUEST_TIMEOUT_S = 60;
 const MAX_NOTE_LENGTH = 200;
+const MAX_INSTRUCTIONS_LENGTH = 4_000;
 const CLIENT_VERSION = '0.1.0';
 
 export interface McpServerTarget {
@@ -49,7 +61,10 @@ export interface McpServerTarget {
   cwd: string;
 }
 
-/** Creates the transport for a server; tests inject in-memory transports. */
+/**
+ * Creates the transport for a server; tests inject in-memory transports. Called once per attempt,
+ * so a stdio server restarted after rejecting `initialize` gets a second transport.
+ */
 export type McpTransportFactory = (target: McpServerTarget) => McpTransport;
 
 export interface McpProviderOptions {
@@ -57,7 +72,7 @@ export interface McpProviderOptions {
   allowlist: WorkflowMcpAllowlist;
   /** Where Pi's user-level `mcp.json` lives. Default: the Pi agent directory. */
   agentDir?: string;
-  /** Per server, covering the handshake and the tool listing. Default 15 s. */
+  /** Applies separately to the handshake and to the tool listing. Default 15 s. */
   connectTimeoutMs?: number;
   createTransport?: McpTransportFactory;
 }
@@ -72,8 +87,18 @@ export interface McpProviderOptions {
  * spec advises for extensions that own resources (§7.1).
  *
  * Tools remain declared directly, even on Pi Durable 1.2.0 and later: honoring Pi's codemode/deferred
- * exposure needs an explicitly configured sandbox/search extension. The tool list is read when a
- * run opens, and servers that need OAuth or a `/login` provider token are skipped with a note.
+ * exposure needs an explicitly configured sandbox/search extension. Servers that need OAuth or a
+ * `/login` provider token are skipped with a note.
+ *
+ * The catalog of a connection is fixed: the tool list is read once, when the connection first
+ * opens. It is not refreshed on reconnect or on list-change notices
+ * (`notifications/tools/list_changed`; no `subscriptions/listen` stream is opened on `2026-07-28`),
+ * so runs sharing a connection see the same tools.
+ *
+ * MCP revisions follow Pi: a connection starts with `initialize`. A server that rejects it is asked
+ * with `server/discover` and spoken to in `2026-07-28`. A stdio server that exits or refuses
+ * `server/discover` after rejecting `initialize` is started once more with `2026-07-28`. The
+ * entry's `protocol` setting (`"auto"`, the default, or `"2026-07-28"`) is honored.
  */
 export function createMcpProvider(options: McpProviderOptions): WorkflowExtensionProvider {
   const pool = new McpPool(options);
@@ -182,7 +207,19 @@ function createServerExtension(
   }
   return {
     extension: ownInternalExtension(
-      defineExtension({ name: `${MCP_EXTENSION_PREFIX}${server}`, tools })
+      defineExtension({
+        name: `${MCP_EXTENSION_PREFIX}${server}`,
+        // Code mode groups tools by their extension's namespace, as Pi's `describeNamespace()` does
+        // for `mcp__<server>`. Nothing reads it unless a host installs code mode.
+        namespace: {
+          name: mcpNamespace(server),
+          description:
+            note(mcpServerSummary(config.description, connection.instructions)) ||
+            `Tools of MCP server ${server}`,
+          ...(connection.instructions ? { instructions: connection.instructions } : {})
+        },
+        tools
+      })
     ),
     count: tools.length
   };
@@ -192,19 +229,21 @@ function createMcpTool(server: string, name: string, tool: McpTool, connection: 
   return defineTool({
     name,
     description: tool.description ?? tool.title ?? `MCP tool ${tool.name} of server ${server}`,
-    // Providers require an object schema, and some reject one without `properties`.
-    parameters: Type.Unsafe<Record<string, unknown>>({
+    // Providers require an object schema, and some reject one without `properties`. A keyword Pi
+    // Durable cannot compile, or a dangling `$ref`, fails that tool's calls, not the run.
+    parameters: {
       ...tool.inputSchema,
       type: 'object',
       properties: tool.inputSchema.properties ?? {}
-    }),
+    },
     // No `replay: 'safe'`: a call cut off by a crash may already have changed the server, and MCP
     // annotations are hints, not guarantees. The model gets an `interrupted` result and decides.
     execute: async (args, api, context) => {
       const signal = context.abortSignal;
       try {
         const client = await connection.ensure(signal);
-        const result = await client.callTool(tool.name, args, {
+        // Pi Durable validated `args` against the object schema above.
+        const result = await client.callTool(tool.name, args as Record<string, unknown>, {
           signal,
           onProgress: (progress) =>
             api.output(
@@ -251,11 +290,18 @@ class McpPool {
   }
 }
 
-/** One server connection, reconnecting on demand after it drops (as Pi does). */
-class McpConnection {
+/** One server connection, reconnecting on demand after it drops, as Pi does. Exported for tests. */
+export class McpConnection {
   refs = 0;
+  /** The catalog, listed once and never refreshed (see `createMcpProvider`). */
   tools: McpTool[] = [];
+  /** What the server said about its tools as a group, pinned with the catalog. */
+  instructions: string | undefined;
+  /** Set by the first successful listing, even of no tools: an empty catalog is fixed too. */
+  #listed = false;
   #client: McpClient | undefined;
+  /** The client of an attempt still connecting, which closing the connection must not wait for. */
+  #attempt: McpClient | undefined;
   #connecting: Promise<McpClient> | undefined;
   #initial: Promise<void> | undefined;
   #closed = false;
@@ -293,43 +339,16 @@ class McpConnection {
 
   async close(): Promise<void> {
     this.#closed = true;
-    const client = this.#client;
+    const clients = [this.#client, this.#attempt];
     this.#client = undefined;
-    // A connect still in flight closes its own client when it notices the connection was closed.
-    await client?.close().catch(() => undefined);
+    this.#attempt = undefined;
+    // Also close an attempt still in flight, so its process does not outlive the last run by up to
+    // `connectTimeoutMs`.
+    await Promise.all(clients.map((client) => client?.close().catch(() => undefined)));
   }
 
   async #connect(): Promise<McpClient> {
-    const { name, config, cwd } = this.target;
-    const timeoutMs = this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    const client = new McpClient({
-      name: 'pi-dynamic-workflows',
-      version: CLIENT_VERSION,
-      requestTimeoutMs: (config.timeout ?? DEFAULT_REQUEST_TIMEOUT_S) * 1000,
-      roots: [{ uri: pathToFileURL(cwd).href, name: basename(cwd) }]
-    });
-    try {
-      const transport = this.options.createTransport
-        ? this.options.createTransport(this.target)
-        : await createDefaultTransport(this.target);
-      await withTimeout(
-        client.connect(transport),
-        timeoutMs,
-        `connecting to MCP server "${name}" timed out after ${Math.round(timeoutMs / 1000)}s`
-      );
-      if (this.tools.length === 0) {
-        this.tools = client.serverCapabilities?.tools
-          ? await withTimeout(
-              client.listTools(),
-              timeoutMs,
-              `listing the tools of "${name}" timed out`
-            )
-          : [];
-      }
-    } catch (error) {
-      await client.close().catch(() => undefined);
-      throw new McpFailure(safeFailureMessage(error));
-    }
+    const client = await this.#openClient();
     if (this.#closed) {
       await client.close().catch(() => undefined);
       throw new Error('the workflow run has closed this connection');
@@ -340,6 +359,107 @@ class McpConnection {
     this.#client = client;
     return client;
   }
+
+  /**
+   * Connects the way Pi does (see `createMcpProvider`). Each phase, the handshake of an attempt and
+   * the tool listing, gets its own `connectTimeoutMs` with no budget across phases, so a slow first
+   * start (`npx -y`) is not cut short by earlier phases.
+   */
+  async #openClient(): Promise<McpClient> {
+    const { name, config } = this.target;
+    const timeoutMs = this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const after = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`;
+    const requestTimeoutMs = (config.timeout ?? DEFAULT_REQUEST_TIMEOUT_S) * 1000;
+    // Pi treats an absent `protocol` and "auto" alike.
+    let protocol: McpProtocolMode = config.protocol ?? 'auto';
+    let rejected: McpInitializeRejectedError | undefined;
+    for (;;) {
+      if (this.#closed) throw new Error('the workflow run has closed this connection');
+      const client = this.#createClient(
+        protocol,
+        requestTimeoutMs,
+        rejected ? Math.min(RESTART_CONNECT_TIMEOUT_MS, requestTimeoutMs) : undefined
+      );
+      this.#attempt = client;
+      try {
+        const transport = this.options.createTransport
+          ? this.options.createTransport(this.target)
+          : await createDefaultTransport(this.target);
+        await withTimeout(
+          client.connect(transport),
+          timeoutMs,
+          `connecting to MCP server "${name}" timed out after ${after}`
+        );
+        if (!this.#listed) {
+          this.tools = client.serverCapabilities?.tools
+            ? await withTimeout(
+                client.listTools(),
+                timeoutMs,
+                `listing the tools of "${name}" timed out after ${after}`
+              )
+            : [];
+          this.instructions = pinInstructions(client.instructions);
+          this.#listed = true;
+        }
+        if (this.#attempt === client) this.#attempt = undefined;
+        return client;
+      } catch (error) {
+        if (this.#attempt === client) this.#attempt = undefined;
+        await client.close().catch(() => undefined);
+        // A stdio server that speaks only `2026-07-28` may exit after rejecting `initialize`, or
+        // refuse `server/discover` on a process that saw it: start it once more with that revision.
+        // Not after a timeout (that server ignores unknown requests), and not for HTTP, where the
+        // same connection can send `server/discover`.
+        const restart =
+          protocol === 'auto' &&
+          error instanceof McpInitializeRejectedError &&
+          !(error.discoverError instanceof McpTimeoutError) &&
+          !('url' in config);
+        if (restart && !this.#closed) {
+          rejected = error;
+          protocol = STATELESS_PROTOCOL_VERSION;
+          continue;
+        }
+        // After a restart, report the first rejection (as Pi does) unless this failure is ours.
+        throw new McpFailure(
+          safeFailureMessage(error instanceof McpFailure ? error : (rejected ?? error))
+        );
+      }
+    }
+  }
+
+  #createClient(
+    protocol: McpProtocolMode,
+    requestTimeoutMs: number,
+    connectTimeoutMs: number | undefined
+  ): McpClient {
+    const { cwd } = this.target;
+    return new McpClient({
+      name: 'pi-dynamic-workflows',
+      version: CLIENT_VERSION,
+      protocol,
+      requestTimeoutMs,
+      ...(connectTimeoutMs === undefined ? {} : { connectTimeoutMs }),
+      roots: [{ uri: pathToFileURL(cwd).href, name: basename(cwd) }]
+    });
+  }
+}
+
+/** Server instructions go to the model only as a bounded, control-free namespace description. */
+function pinInstructions(value: string | undefined): string | undefined {
+  const cleaned = value ? terminalMultiline(value).trim() : '';
+  return cleaned ? truncate(cleaned, MAX_INSTRUCTIONS_LENGTH) : undefined;
+}
+
+/** At most `max` code points, ending in `…` when cut; never splits a surrogate pair. */
+function truncate(value: string, max: number): string {
+  if (value.length <= max) return value;
+  const points: string[] = [];
+  for (const point of value) {
+    points.push(point);
+    if (points.length > max) break;
+  }
+  return points.length <= max ? value : `${points.slice(0, max - 1).join('')}…`;
 }
 
 async function createDefaultTransport({
@@ -353,6 +473,13 @@ async function createDefaultTransport({
       headers: await resolveHeaders(config.headers, `MCP server "${name}"`)
     });
   }
+  const serverCwd = resolve(cwd, expandHome(config.cwd ?? '.'));
+  if (commandHoldsArguments(config.command, config.args, serverCwd)) {
+    // The command may carry credentials (`--token=…`): the message names the rule, not the value.
+    throw new McpFailure(
+      'its "command" holds arguments; put them in "args" (command is one executable)'
+    );
+  }
   const env: Record<string, string> = {};
   await Promise.all(
     Object.entries(config.env ?? {}).map(async ([key, value]) => {
@@ -362,7 +489,7 @@ async function createDefaultTransport({
   return new StdioTransport({
     command: expandHome(config.command),
     args: config.args?.map(expandHome),
-    cwd: resolve(cwd, expandHome(config.cwd ?? '.')),
+    cwd: serverCwd,
     env,
     stderr: 'pipe'
   });
@@ -411,6 +538,10 @@ function safeFailureMessage(error: unknown): string {
   if (error instanceof McpAuthRequiredError) {
     return 'it requires sign-in (use /mcp in Pi); workflows cannot sign in yet, so give it an Authorization header';
   }
+  if (error instanceof McpInitializeRejectedError) {
+    // The rejection's own message is server data; say only what was tried.
+    return 'it rejected the MCP handshake (initialize and server/discover); inspect /mcp in Pi, and check the server\'s "protocol" setting';
+  }
   // Transport exceptions, URLs, stderr, and protocol error messages are arbitrary server data.
   // Do not attach a cause: Durable may serialize it. Raw diagnostics belong in /mcp, not a run.
   return 'connection or request failed; inspect /mcp in Pi for diagnostics';
@@ -423,5 +554,5 @@ function describe(error: unknown): string {
 /** One bounded, single-line terminal note. This is formatting, not secret redaction. */
 function note(value: string): string {
   const line = terminalLine(value);
-  return line.length > MAX_NOTE_LENGTH ? `${line.slice(0, MAX_NOTE_LENGTH - 1)}…` : line;
+  return truncate(line, MAX_NOTE_LENGTH);
 }

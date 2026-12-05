@@ -12,7 +12,12 @@ import {
 import type { WorkflowProfileResolverContext } from '../../src/profiles/contracts.js';
 import { createWorkflowProfileResolver } from '../../src/profiles/routing.js';
 
-function model(provider: string, id: string, reasoning = true): Model<Api> {
+function model(
+  provider: string,
+  id: string,
+  reasoning = true,
+  thinkingLevelMap?: Record<string, string | null>
+): Model<Api> {
   return {
     provider,
     id,
@@ -23,7 +28,8 @@ function model(provider: string, id: string, reasoning = true): Model<Api> {
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 1,
-    maxTokens: 1
+    maxTokens: 1,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {})
   } as Model<Api>;
 }
 
@@ -396,6 +402,82 @@ test('profile resolver enforces a session-scoped thinking level pin', () => {
   assert.deepEqual(
     createWorkflowProfileResolver([{ ...profile, thinkingLevel: 'low' }], resolverContext)('fast'),
     { model: target, thinkingLevel: 'low' }
+  );
+});
+
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/** The thinking levels a profile on `target` is approved for, probing every level. */
+function approvedLevels(target: Model<Api>): string[] {
+  return THINKING_LEVELS.filter((thinkingLevel) => {
+    const profile = { name: 'p', description: 'Probe', model: target.id, thinkingLevel };
+    try {
+      const route = createWorkflowProfileResolver([profile], context(undefined, [target]))('p');
+      assert.deepEqual(route, { model: target, thinkingLevel });
+      return true;
+    } catch (error) {
+      if (error instanceof Error && /thinking level is unsupported/.test(error.message)) {
+        return false;
+      }
+      throw error;
+    }
+  });
+}
+
+test('profile resolver approves xhigh and max only for models that map them', () => {
+  assert.deepEqual(approvedLevels(model('active', 'plain')), [
+    'off',
+    'minimal',
+    'low',
+    'medium',
+    'high'
+  ]);
+  assert.deepEqual(approvedLevels(model('active', 'xhigh-only', true, { xhigh: 'xhigh' })), [
+    'off',
+    'minimal',
+    'low',
+    'medium',
+    'high',
+    'xhigh'
+  ]);
+  assert.deepEqual(
+    approvedLevels(model('active', 'extended', true, { xhigh: 'xhigh', max: 'max' })),
+    [...THINKING_LEVELS]
+  );
+});
+
+test('profile resolver approves only off for a model without reasoning, whatever its map says', () => {
+  assert.deepEqual(approvedLevels(model('active', 'chat', false)), ['off']);
+  assert.deepEqual(
+    approvedLevels(model('active', 'chat-mapped', false, { xhigh: 'xhigh', max: 'max' })),
+    ['off']
+  );
+});
+
+test('profile resolver rejects off and minimal on a model that has neither, like GPT-6.2', () => {
+  // The thinkingLevelMap of openai/gpt-6.2-astra in Pi 1.8.0.
+  const astra = model('active', 'gpt-6.2-astra', true, {
+    off: null,
+    minimal: null,
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    xhigh: 'xhigh',
+    max: 'max'
+  });
+  assert.deepEqual(approvedLevels(astra), ['low', 'medium', 'high', 'xhigh', 'max']);
+
+  const pinnedOff = {
+    ...context(undefined, [astra]),
+    scopedModels: [{ model: astra, thinkingLevel: 'off' as const }]
+  };
+  assert.throws(
+    () =>
+      createWorkflowProfileResolver(
+        [{ name: 'p', description: 'Probe', model: astra.id, thinkingLevel: 'off' }],
+        pinnedOff
+      )('p'),
+    /thinking level is unsupported by the selected model/
   );
 });
 

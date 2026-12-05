@@ -185,6 +185,24 @@ test('short runtime reports retain their message, stack, and timestamp', async (
   ]);
 });
 
+test('a report keeps its Pi Durable kind, also when it is truncated to fit', async () => {
+  acquireRunLock(root, 'kinds')();
+  const error = new Error('cut off');
+  appendRunReport(root, 'kinds', error, 42, 'task_interrupted');
+  appendRunReport(root, 'kinds', 'x'.repeat(10_000), 43, 'task_faulted');
+  const lines = (await readFile(join(root, 'kinds', 'reports.log'), 'utf8')).trimEnd().split('\n');
+  const [short, long] = lines.map((line) => JSON.parse(line));
+  assert.deepEqual(short, {
+    at: 42,
+    kind: 'task_interrupted',
+    message: 'cut off',
+    stack: error.stack
+  });
+  assert.equal(long.kind, 'task_faulted');
+  assert.equal(long.truncated, true);
+  for (const line of lines) assert.ok(Buffer.byteLength(`${line}\n`, 'utf8') <= 4000);
+});
+
 test.each(['x', '😀汉', '"\\\n\u0000'])(
   'long runtime reports remain valid, byte-bounded JSONL with truncation markers: %j',
   async (text) => {

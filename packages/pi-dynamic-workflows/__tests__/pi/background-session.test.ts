@@ -289,8 +289,18 @@ test.each([
       assert.equal(results.length, workflowCount, 'each completed workflow is collected once');
       for (const result of results) {
         assert.ok(result.type === 'message' && result.message.role === 'toolResult');
-        assert.ok(result.message.usage?.totalTokens);
         assert.ok(JSON.stringify(result.message.details).includes('usageReceipt'));
+        // The child's model spend is a usage entry of its own, never also on the tool result.
+        assert.equal(result.message.usage?.totalTokens ?? 0, 0);
+      }
+      const spend = sm.getEntries().filter((entry) => entry.type === 'usage');
+      assert.equal(spend.length, workflowCount, 'each collected run records its model spend once');
+      for (const entry of spend) {
+        assert.ok(entry.type === 'usage');
+        assert.equal(entry.kind, 'workflow');
+        assert.equal(entry.provider, faux.getModel().provider);
+        assert.equal(entry.model, faux.getModel().id);
+        assert.ok(entry.usage.totalTokens > 0);
       }
       assert.equal(childCalls, workflowCount);
       assert.equal(new Set(collections).size, workflowCount);

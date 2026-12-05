@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import type { ExtensionCommandContext, Theme } from '@earendil-works/pi-coding-agent';
 import {
+  getKeybindings,
   type KeybindingsConfig,
   KeybindingsManager,
   type TUI,
@@ -557,6 +558,66 @@ test('m sends a steer to the followed agent, and Esc abandons the message', asyn
   await settle();
   expect(host.steer).toHaveBeenCalledWith('run-1', 7, 'Use pnpm');
   assert.match(text(), /Sent\./);
+});
+
+/** Raw input for `tui.editor.cursorLeft` from the live keybindings, so a remap fails loudly. */
+function cursorLeft(): string {
+  const data = ['\u001b[D', '\u001bOD', '\u0002'].find((candidate) =>
+    getKeybindings().matches(candidate, 'tui.editor.cursorLeft')
+  );
+  if (data === undefined)
+    throw new Error('No known key sequence is bound to tui.editor.cursorLeft');
+  return data;
+}
+
+test('a steer keeps typing where the cursor is after a paste is cleaned', async () => {
+  const { browser, host, sink, lines, type, settle, follow } = liveBrowser();
+  await follow();
+  sink.push?.(lines(2));
+
+  browser.handleInput('m');
+  type('Use pnpm');
+  for (let i = 0; i < 5; i++) browser.handleInput(cursorLeft()); // Use| pnpm
+  browser.handleInput('\u001b[200~X\u001b]8;;https://example.test\u0007Y\r\n\t\u001b[201~');
+  browser.handleInput('Z');
+  browser.handleInput('\r');
+  await settle();
+
+  // The paste lost its link and line break, kept its widened tab, and Z went right after it.
+  expect(host.steer).toHaveBeenCalledWith('run-1', 7, 'UseXY    Z pnpm');
+});
+
+test('a steer keeps typing where the cursor is after a stripped character', async () => {
+  const { browser, host, sink, lines, type, settle, follow } = liveBrowser();
+  await follow();
+  sink.push?.(lines(2));
+
+  browser.handleInput('m');
+  type('Use pnpm');
+  for (let i = 0; i < 5; i++) browser.handleInput(cursorLeft()); // Use| pnpm
+  browser.handleInput('\u202e');
+  browser.handleInput('Z');
+  browser.handleInput('\r');
+  await settle();
+
+  expect(host.steer).toHaveBeenCalledWith('run-1', 7, 'UseZ pnpm');
+});
+
+test('a steer still strips controls from a paste split across chunks', async () => {
+  const { browser, host, sink, lines, type, settle, follow } = liveBrowser();
+  await follow();
+  sink.push?.(lines(2));
+
+  browser.handleInput('m');
+  type('Use pnpm');
+  browser.handleInput('\u001b[200~X\u001b]8;;');
+  browser.handleInput('https://example.test\u0007Y\u001b[201~');
+  browser.handleInput('\r');
+  await settle();
+
+  // No single chunk holds this paste, so only the fallback cleans it. The text must be free of
+  // controls and keep the paste.
+  expect(host.steer).toHaveBeenCalledWith('run-1', 7, 'Use pnpmXY');
 });
 
 test('m is refused when the agent is idle or the transcript is only a snapshot', async () => {

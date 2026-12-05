@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import {
@@ -11,7 +12,7 @@ import {
   fauxProvider,
   fauxToolCall,
   type TranscriptContext,
-  Type
+  type Usage
 } from '@earendil-works/pi-ai';
 import {
   defineExtension,
@@ -20,10 +21,17 @@ import {
   type ToolTaskInput
 } from '@earendil-works/pi-durable';
 import * as sqlite from '@earendil-works/pi-durable/storage/sqlite/node';
+import { Type } from 'typebox';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { WorkflowHost, type WorkflowRunBinding } from '../../src/durable/host.js';
 import { runDatabasePath, runLockOwner } from '../../src/durable/store.js';
 import { workflowFailureMessage } from '../../src/pi/workflow-tool.js';
+import {
+  type CommitFault,
+  commitStored,
+  injectCommitFault,
+  injectReadFault
+} from './storage-faults.js';
 
 vi.mock('@earendil-works/pi-durable/storage/sqlite/node', { spy: true });
 const { openNodeSqliteStorage } = await vi.importActual<typeof sqlite>(
@@ -100,7 +108,7 @@ function interceptStorage(wrap: (storage: Storage) => void) {
   });
 }
 
-test.each(['before', 'after'] as const)(
+test.each(['before', 'after', 'refuse'] as const)(
   'a %s-commit storage failure interrupts instead of losing the run or retrying in-process',
   async (when) => {
     let armed = false;
@@ -108,19 +116,20 @@ test.each(['before', 'after'] as const)(
     let commitsAfterFailure = 0;
     interceptStorage((storage) => {
       const commit = storage.commit.bind(storage);
-      storage.commit = async (writes, ctx) => {
+      storage.commit = async (...args) => {
         if (failed) commitsAfterFailure++;
-        if (
-          armed &&
-          !failed &&
-          writes.some((write) => write.type === 'entry' && write.value.kind === 'pi.assistant')
-        ) {
-          if (when === 'after') await commit(writes, ctx);
-          failed = true;
-          throw new Error('injected disk failure');
-        }
-        return commit(writes, ctx);
+        return commit(...args);
       };
+      injectCommitFault(storage, {
+        when,
+        target: (batch) =>
+          batch.some((write) => write.type === 'entry' && write.value.kind === 'pi.assistant'),
+        error: new Error('injected disk failure'),
+        armed: () => armed && !failed,
+        onFault: () => {
+          failed = true;
+        }
+      });
     });
     const seen: unknown[] = [];
     respond((ctx) => {
@@ -158,12 +167,13 @@ test.each(['before', 'after'] as const)(
     assert.equal(result.status, 'completed');
     if (result.status === 'completed')
       assert.deepEqual(result.value, ['answer alpha', 'answer beta']);
-    assert.deepEqual(seen, when === 'before' ? ['beta'] : []);
+    // Only an `after` fault stored the failed commit, so only it keeps beta's answer.
+    assert.deepEqual(seen, when === 'after' ? [] : ['beta']);
     await resumed.close();
   }
 );
 
-test.each(['before', 'after'] as const)(
+test.each(['before', 'after'] as const satisfies readonly CommitFault[])(
   'a %s-commit failure after worktree creation recovers the same checkout without resetting edits',
   async (when) => {
     const exec = promisify(execFile);
@@ -174,20 +184,16 @@ test.each(['before', 'after'] as const)(
     await writeFile(join(directory, 'tracked.txt'), 'base');
     await git('add', 'tracked.txt');
     await git('commit', '-qm', 'base');
-    interceptStorage((storage) => {
-      const commit = storage.commit.bind(storage);
-      storage.commit = async (writes, ctx) => {
-        if (
-          writes.some(
+    interceptStorage((storage) =>
+      injectCommitFault(storage, {
+        when,
+        target: (batch) =>
+          batch.some(
             (write) => write.type === 'conversation' && write.value.owner?.taskId !== undefined
-          )
-        ) {
-          if (when === 'after') await commit(writes, ctx);
-          throw new Error('lost conversation commit');
-        }
-        return commit(writes, ctx);
-      };
-    });
+          ),
+        error: new Error('lost conversation commit')
+      })
+    );
     respond(() => fauxAssistantMessage('done'));
     const first = host();
     const handle = await first.start(
@@ -220,13 +226,9 @@ return await agent('edit', { isolation: 'worktree' })`,
 
 test('a read failure closes providers and releases the lease even without a waiter', async () => {
   let failReads = false;
-  interceptStorage((storage) => {
-    const task = storage.task.bind(storage);
-    storage.task = async (...args) => {
-      if (failReads) throw new Error('injected read failure');
-      return task(...args);
-    };
-  });
+  interceptStorage((storage) =>
+    injectReadFault(storage, { armed: () => failReads, error: new Error('injected read failure') })
+  );
   let running = false;
   let providerClosed = false;
   let wasAborted = false;
@@ -358,16 +360,14 @@ test.each(['shutdown', 'storage failure'] as const)(
 );
 
 test('an uncertain initial commit never deletes a run that SQLite admitted', async () => {
-  interceptStorage((storage) => {
-    const commit = storage.commit.bind(storage);
-    storage.commit = async (writes, ctx) => {
-      const seq = await commit(writes, ctx);
-      if (writes.some((write) => write.type === 'task' && write.value.kind === 'workflow.run')) {
-        throw new Error('lost commit acknowledgement');
-      }
-      return seq;
-    };
-  });
+  interceptStorage((storage) =>
+    injectCommitFault(storage, {
+      when: 'after',
+      target: (batch) =>
+        batch.some((write) => write.type === 'task' && write.value.kind === 'workflow.run'),
+      error: new Error('lost commit acknowledgement')
+    })
+  );
   const runs = host();
   await assert.rejects(
     runs.start({ script: SCRIPT, cwd: directory }, binding()),
@@ -385,20 +385,16 @@ test('an uncertain initial commit never deletes a run that SQLite admitted', asy
 test.each(['before', 'after'] as const)(
   'a %s-commit receipt failure preserves the result and unreported spend',
   async (when) => {
-    interceptStorage((storage) => {
-      const commit = storage.commit.bind(storage);
-      storage.commit = async (writes, ctx) => {
-        if (
-          writes.some(
+    interceptStorage((storage) =>
+      injectCommitFault(storage, {
+        when,
+        target: (batch) =>
+          batch.some(
             (write) => write.type === 'document.create' && write.record.kind === 'workflow.billing'
-          )
-        ) {
-          if (when === 'after') await commit(writes, ctx);
-          throw new Error('receipt storage failed');
-        }
-        return commit(writes, ctx);
-      };
-    });
+          ),
+        error: new Error('receipt storage failed')
+      })
+    );
     respond((ctx) => fauxAssistantMessage(`answer ${prompt(ctx)}`));
     const first = host();
     const handle = await first.start({ script: SCRIPT, cwd: directory }, binding());
@@ -484,7 +480,8 @@ test.each(['safe', 'unsafe'] as const)(
       const input = record.input as ToolTaskInput;
       assert.equal(input.kind, 'model');
       if (input.kind !== 'model') return;
-      await storage.commit(
+      await commitStored(
+        storage,
         [
           {
             type: 'task',
@@ -511,3 +508,162 @@ test.each(['safe', 'unsafe'] as const)(
     await resumed.close();
   }
 );
+
+/**
+ * A real database from a Pi Durable 1.3.0 workflow host (`sqlite3 .dump`, SQLite schema 1, rows
+ * unedited), left when its session closed with the second agent in flight. The first agent ran a
+ * `bash` tool call and was paid. Script:
+ *
+ *   const first = await agent('legacy first: run the tool', { label: 'first' })
+ *   const second = await agent('legacy second', { label: 'second' })
+ *   return { first, second }
+ */
+const LEGACY_RUN_ID = '20261205-212350-legacy-71d9';
+const LEGACY_FIXTURE = new URL('../fixtures/legacy-1.3.0-interrupted.sql', import.meta.url);
+/** What the 1.3.0 provider ledger recorded for the paid first agent (priced faux model). */
+const LEGACY_PAID = {
+  input: 949,
+  output: 18,
+  cacheRead: 922,
+  cacheWrite: 949,
+  totalTokens: 2838,
+  cost: 2.31745
+};
+const LEGACY_SCRIPT = `export const meta = { name: 'legacy', description: 'Saved mid-flight by Pi 1.3.0' }
+const first = await agent('legacy first: run the tool', { label: 'first' })
+const second = await agent('legacy second', { label: 'second' })
+return { first, second }`;
+
+async function installLegacyRun(): Promise<void> {
+  const database = runDatabasePath(join(directory, 'runs'), LEGACY_RUN_ID);
+  await mkdir(join(database, '..'), { recursive: true });
+  const db = new DatabaseSync(database);
+  try {
+    db.exec(await readFile(LEGACY_FIXTURE, 'utf8'));
+  } finally {
+    db.close();
+  }
+}
+
+/** The storage format on disk, read without Pi Durable. */
+function storedFormat() {
+  const db = new DatabaseSync(runDatabasePath(join(directory, 'runs'), LEGACY_RUN_ID), {
+    readOnly: true
+  });
+  try {
+    const { version } = db.prepare('SELECT version FROM durable_schema').get() as {
+      version: number;
+    };
+    const { quoted } = db
+      .prepare(`SELECT COUNT(*) AS quoted FROM tasks WHERE kind LIKE '"%'`)
+      .get() as { quoted: number };
+    return { version, jsonLiteralKinds: quoted > 0 };
+  } finally {
+    db.close();
+  }
+}
+
+function assertLegacySpend(usage: Usage) {
+  for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens'] as const) {
+    assert.ok(usage[key] >= LEGACY_PAID[key], `${key} keeps the 1.3.0 spend`);
+  }
+}
+
+test('a run saved mid-flight by Pi 1.3.0 migrates on open and resumes without re-issuing paid work', async () => {
+  await installLegacyRun();
+  assert.deepEqual(
+    storedFormat(),
+    { version: 1, jsonLiteralKinds: true },
+    'the fixture must be a genuine pre-1.4 database'
+  );
+  const seen: string[] = [];
+  respond((ctx) => {
+    seen.push(String(prompt(ctx)));
+    return fauxAssistantMessage('second done');
+  });
+  const runs = host();
+  assert.equal(runs.list().find((run) => run.runId === LEGACY_RUN_ID)?.status, 'interrupted');
+
+  // Reading the saved run migrates its storage and shows what 1.3.0 recorded, calling no model.
+  const saved = await runs.report(LEGACY_RUN_ID);
+  assert.equal(saved.status, 'interrupted');
+  assert.deepEqual(
+    Object.values(saved.attempts[0].agents).map((agent) => [agent.label, agent.status]),
+    [
+      ['first', 'done'],
+      ['second', 'running']
+    ]
+  );
+  for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens'] as const) {
+    assert.equal(saved.usage[key], LEGACY_PAID[key], `saved ${key}`);
+  }
+  assert.ok(Math.abs(saved.usage.cost.total - LEGACY_PAID.cost) < 1e-9);
+  assert.deepEqual(seen, []);
+
+  // Each report() opens the Session, and opening counts a task the crash cut off. Pi Durable ends
+  // a task cut off `restartLimit` (default 5) times, so repeated inspection must count the crash
+  // once.
+  for (let opens = 0; opens < 7; opens++) {
+    const again = await runs.report(LEGACY_RUN_ID);
+    assert.equal(again.status, 'interrupted');
+    assert.deepEqual(
+      Object.values(again.attempts[0].agents).map((agent) => agent.status),
+      ['done', 'running']
+    );
+  }
+  assert.deepEqual(seen, []);
+
+  const resumed = await runs.resume(LEGACY_RUN_ID, {}, binding());
+  assert.equal(resumed.mode, 'continued');
+  const outcome = await resumed.wait();
+  assert.equal(outcome.status, 'completed');
+  if (outcome.status !== 'completed') return;
+  assert.deepEqual(outcome.value, { first: 'first done', second: 'second done' });
+  // The paid agent is not asked again; the one that was in flight runs once.
+  assert.deepEqual(seen, ['legacy second']);
+  // The 1.3.0 spend is still unreported, and the new calls (cost 0) neither lose nor double it.
+  assertLegacySpend(outcome.unreportedUsage);
+  assert.ok(outcome.unreportedUsage.totalTokens > LEGACY_PAID.totalTokens);
+  assert.ok(Math.abs(outcome.unreportedUsage.cost.total - LEGACY_PAID.cost) < 1e-9);
+  assert.ok(outcome.usageReceipt);
+  await resumed.close();
+  await runs.closeAll();
+
+  const migrated = storedFormat();
+  assert.ok(migrated.version > 1, 'opening a 1.3.0 database migrates its schema');
+  assert.equal(migrated.jsonLiteralKinds, false, 'task kinds are stored as plain text');
+});
+
+test('a Pi 1.3.0 run resumes under a replacement script and reuses the identical paid call', async () => {
+  await installLegacyRun();
+  const seen: string[] = [];
+  respond((ctx) => {
+    seen.push(String(prompt(ctx)));
+    return fauxAssistantMessage('third done');
+  });
+  const runs = host();
+  const script = LEGACY_SCRIPT.replace(
+    "const second = await agent('legacy second', { label: 'second' })\nreturn { first, second }",
+    "const third = await agent('legacy third', { label: 'third' })\nreturn { first, third }"
+  );
+  assert.notEqual(script, LEGACY_SCRIPT);
+  const resumed = await runs.resume(LEGACY_RUN_ID, { script }, binding());
+  assert.equal(resumed.mode, 'retried');
+  assert.equal(resumed.attemptNumber, 2);
+  const outcome = await resumed.wait();
+  assert.equal(outcome.status, 'completed');
+  if (outcome.status !== 'completed') return;
+  assert.deepEqual(outcome.value, { first: 'first done', third: 'third done' });
+  assert.deepEqual(seen, ['legacy third'], 'the paid first call is reused, not repeated');
+  assertLegacySpend(outcome.unreportedUsage);
+  await resumed.close();
+
+  const report = await runs.report(LEGACY_RUN_ID);
+  assert.deepEqual(
+    report.attempts.map((attempt) => attempt.status),
+    ['aborted', 'completed']
+  );
+  const first = Object.values(report.attempts[1].agents).find((agent) => agent.label === 'first');
+  assert.equal(first?.reusedFrom, 1);
+  assert.equal(first?.status, 'done');
+});

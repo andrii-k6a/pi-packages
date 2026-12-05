@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { appendFileSync } from 'node:fs';
 import { appendFile, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +10,7 @@ import {
   fauxText,
   type Usage
 } from '@earendil-works/pi-ai';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, test } from 'vitest';
 import type { WorkflowUsageReceipt } from '../../src/durable/billing.js';
 import { WorkflowHost, type WorkflowHostOptions } from '../../src/durable/host.js';
@@ -303,4 +305,128 @@ test('reading a library outcome is not an acknowledgement; an explicit durable a
   assert.equal(replay.status, 'completed');
   if (replay.status === 'completed') assert.equal(replay.unreportedUsage.totalTokens, 0);
   await third.close();
+});
+
+type Appended = Parameters<NonNullable<Parameters<WorkflowHost['settleDeliveries']>[1]>>[0];
+/** What Pi does with pi.appendUsage(): write a usage entry to the session file. */
+function piAppend(file: string, into: Appended[]) {
+  return (record: Appended) => {
+    into.push(record);
+    appendFileSync(file, `${JSON.stringify({ type: 'usage', ...record })}\n`);
+  };
+}
+
+test('model spend is recorded once as workflow usage entries and is not also charged on the tool result', async () => {
+  const { host } = runtime();
+  const tool = createWorkflowTool({ host, promptContext, attributeModelUsage: true });
+  const result = await tool.execute('call-1', { script: SCRIPT }, undefined, undefined, ctx());
+  const { runId } = receipt(result);
+  await persist(result, 'call-1');
+  const appended: Appended[] = [];
+  await host.settleDeliveries(parent, piAppend(parent, appended));
+
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].kind, 'workflow');
+  assert.equal(appended[0].provider, 'faux');
+  assert.equal(appended[0].model, 'faux-1');
+  assert.match(appended[0].note, new RegExp(runId));
+  const report = await host.report(runId);
+  assert.ok(appended[0].usage.totalTokens > 0);
+  assert.equal(
+    (result.usage?.totalTokens ?? 0) + appended[0].usage.totalTokens,
+    report.usage.totalTokens
+  );
+  assert.equal(host.isActive(runId), false);
+
+  const replay = await runtime().tool.execute(
+    'call-2',
+    { resume: runId },
+    undefined,
+    undefined,
+    ctx()
+  );
+  assert.equal(replay.usage, undefined);
+  assert.equal(faux.state.callCount, 1);
+});
+
+test('a crash between the tool result and the model entries offers only the model spend to the next session', async () => {
+  const first = runtime();
+  const tool = createWorkflowTool({
+    host: first.host,
+    promptContext,
+    attributeModelUsage: true
+  });
+  const result = await tool.execute('call-1', { script: SCRIPT }, undefined, undefined, ctx());
+  const { runId } = receipt(result);
+  await persist(result, 'call-1');
+  await first.host.closeAll(); // The process died before pi.appendUsage() ran.
+
+  const other = join(directory, 'other.jsonl');
+  await writeFile(other, '{"type":"session","id":"other"}\n');
+  const second = runtime();
+  const retry = await second.tool.execute(
+    'call-2',
+    { resume: runId },
+    undefined,
+    undefined,
+    ctx(other)
+  );
+  const report = await second.host.report(runId);
+
+  assert.ok(retry.usage?.totalTokens);
+  assert.equal(
+    (result.usage?.totalTokens ?? 0) + retry.usage.totalTokens,
+    report.usage.totalTokens,
+    'the tool part was delivered once and the model part is offered once'
+  );
+  assert.equal(faux.state.callCount, 1);
+  await persist(retry, 'call-2', other);
+  await second.host.settleDeliveries(other);
+  const replay = await runtime().tool.execute(
+    'call-3',
+    { resume: runId },
+    undefined,
+    undefined,
+    ctx(other)
+  );
+  assert.equal(replay.usage, undefined);
+});
+
+test('a failed append, such as a stale session after a switch, leaves the model spend to be offered again', async () => {
+  const { host } = runtime();
+  const tool = createWorkflowTool({ host, promptContext, attributeModelUsage: true });
+  const result = await tool.execute('call-1', { script: SCRIPT }, undefined, undefined, ctx());
+  const { runId } = receipt(result);
+  await persist(result, 'call-1');
+
+  await host.settleDeliveries(parent, () => {
+    throw new Error('This extension ctx is stale after session replacement');
+  });
+  assert.equal(host.isActive(runId), false, 'the lease is released even though delivery failed');
+
+  const second = runtime();
+  const retry = await second.tool.execute('call-2', { resume: runId }, undefined, undefined, ctx());
+  const report = await second.host.report(runId);
+  assert.ok(retry.usage?.totalTokens);
+  assert.equal(
+    (result.usage?.totalTokens ?? 0) + retry.usage.totalTokens,
+    report.usage.totalTokens,
+    'nothing is lost and nothing is charged twice'
+  );
+  assert.equal(faux.state.callCount, 1);
+});
+
+test('an in-memory Pi session with attribution on gets one acknowledged aggregate and no split', async () => {
+  const { host } = runtime();
+  const tool = createWorkflowTool({ host, promptContext, attributeModelUsage: true });
+  const memory = { ...(ctx() as object), sessionManager: SessionManager.inMemory() } as never;
+  const result = await tool.execute('call-1', { script: SCRIPT }, undefined, undefined, memory);
+  const { runId } = receipt(result);
+
+  assert.equal(receipt(result).models, undefined, 'nothing will be appended, so nothing is split');
+  assert.equal(result.usage?.totalTokens, (await host.report(runId)).usage.totalTokens);
+  assert.equal(host.isActive(runId), false, 'acknowledged immediately: no lease is held');
+  const again = await tool.execute('call-2', { resume: runId }, undefined, undefined, memory);
+  assert.equal(again.usage, undefined);
+  assert.equal(faux.state.callCount, 1);
 });

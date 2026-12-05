@@ -34,6 +34,7 @@ export type OpenRun = {
   liveCache: Map<number, { entry: LiveEntry; readAt: number }>;
   usageDelivery?: UsageDestination;
   offer?: Promise<UsageOffer>;
+  settlingUsage?: Promise<void>;
   close(discard?: boolean): Promise<void>;
 };
 
@@ -69,7 +70,7 @@ export function ownOpenRun(resources: OpenRunResources, callbacks: OwnershipCall
     isClosed: () => isClosed,
     sessionClosing: false,
     close: (discard = false) => {
-      unsubscribe();
+      commits.detach();
       if (indexTimer) clearTimeout(indexTimer);
       closing ??= (async () => {
         isClosed = true;
@@ -93,13 +94,18 @@ export function ownOpenRun(resources: OpenRunResources, callbacks: OwnershipCall
   };
   // Refresh the listing cache after commits, not just polling, so abrupt death retains progress.
   let indexTimer: ReturnType<typeof setTimeout> | undefined;
-  const unsubscribe = open.harness.subscribeCommits(() => {
-    if (indexTimer || isClosed) return;
-    indexTimer = setTimeout(() => {
-      indexTimer = undefined;
-      if (!isClosed) callbacks.writeIndex(open).catch(callbacks.report);
-    }, INDEX_THROTTLE_MS);
-    indexTimer.unref?.();
+  // Commit observers are synchronous, like `subscribeClose` below: `advance` only arms a timer, and
+  // the Session closing is covered by `closed` below.
+  const commits = open.harness.observeCommits({
+    advance() {
+      if (indexTimer || isClosed) return;
+      indexTimer = setTimeout(() => {
+        indexTimer = undefined;
+        if (!isClosed) callbacks.writeIndex(open).catch(callbacks.report);
+      }, INDEX_THROTTLE_MS);
+      indexTimer.unref?.();
+    },
+    end() {}
   });
   const unsubscribeClose = open.harness.subscribeClose(() => {
     // This callback runs on the Session line: capture only, never call Session APIs here.
@@ -108,7 +114,7 @@ export function ownOpenRun(resources: OpenRunResources, callbacks: OwnershipCall
   // Durable 1.2 joins every invocation before resolving closed, even without an awaiting caller.
   void open.harness.closed
     .then(async (end) => {
-      if (end.reason === 'failed') await open.close();
+      if (end.kind === 'failed') await open.close();
     })
     .catch(callbacks.report);
   return open;

@@ -1,11 +1,14 @@
-import type { JsonValue } from '@earendil-works/chord';
+import type { Context } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
 import type { Usage } from '@earendil-works/pi-ai';
 import type {
+  ConversationTranscript,
   ConversationView,
   EntryRecord,
   InboxState,
   LiveState,
-  SubmissionId
+  SubmissionId,
+  TranscriptView
 } from '@earendil-works/pi-durable';
 import { terminalMultiline } from '../shared/terminal-text.js';
 import { addUsage, emptyUsage } from '../shared/usage.js';
@@ -292,6 +295,48 @@ export function followedTranscript(
     queued: queued.length,
     paused: lastMarker?.kind === PAUSED_ENTRY
   };
+}
+
+/**
+ * `followedTranscript` of a conversation view, whose entries are only a bounded window. Pages in
+ * the window's earlier entries and any gap through `transcript` until `maxEntries` are held. The
+ * cap drops the oldest entries, since a live follower cares most about the newest, and the first
+ * item says so. A failed page keeps what is loaded instead of dropping the update.
+ */
+export async function followedView(
+  transcript: ConversationTranscript,
+  view: ConversationView,
+  context: Context,
+  maxEntries: number
+): Promise<FollowedTranscript> {
+  let merged: TranscriptView = transcript.merge(view);
+  let omitted = false;
+  try {
+    for (;;) {
+      const gap = merged.items.find((item) => item.kind === 'gap');
+      if (gap) {
+        merged = await transcript.fillGap(gap, context);
+        continue;
+      }
+      if (merged.items[0]?.kind === 'earlier') {
+        if (merged.items.length > maxEntries) {
+          omitted = true;
+          break;
+        }
+        merged = await transcript.loadEarlier(context);
+        continue;
+      }
+      break;
+    }
+  } catch {
+    omitted = merged.items.some((item) => item.kind !== 'entry');
+  }
+  const entries = merged.items.flatMap((item) => (item.kind === 'entry' ? [item.entry] : []));
+  const followed = followedTranscript({ entries, docs: merged.docs });
+  if (omitted) {
+    followed.items.unshift({ role: 'note', text: '[earlier entries are not shown]' });
+  }
+  return followed;
 }
 
 /** Steers a running subagent has not read yet, oldest first. */

@@ -286,14 +286,17 @@ export function appendRunReport(
   root: string,
   runId: string,
   error: unknown,
-  at = Date.now()
+  at = Date.now(),
+  /** What Pi Durable says the report is about (`task_faulted`, `task_interrupted`, ...). */
+  kind?: string
 ): void {
   try {
     const message = error instanceof Error ? error.message : String(error);
     const stack = error instanceof Error ? error.stack : undefined;
-    let line = JSON.stringify({ at, message, ...(stack ? { stack } : {}) });
+    const tag = kind === undefined ? {} : { kind };
+    let line = JSON.stringify({ at, ...tag, message, ...(stack ? { stack } : {}) });
     if (Buffer.byteLength(line) + 1 > MAX_REPORT_BYTES) {
-      const record = { at, message: '', ...(stack ? { stack: '' } : {}), truncated: true };
+      const record = { at, ...tag, message: '', ...(stack ? { stack: '' } : {}), truncated: true };
       // Reserve the JSON envelope and final LF. Budget the serialized fields, including escapes,
       // rather than slicing JSON or treating UTF-16 character counts as UTF-8 bytes.
       const budget = MAX_REPORT_BYTES - Buffer.byteLength(JSON.stringify(record)) - 1;

@@ -113,6 +113,8 @@ export interface WorkflowToolOptions {
   host?: WorkflowHost;
   /** Session-scoped background execution and result-ready delivery. */
   backgroundRuns?: WorkflowBackgroundRuns;
+  /** Split model spend off the tool result; `turn_end` appends it as per-model usage entries. */
+  attributeModelUsage?: boolean;
   /** Override project-context capture for subagent prompts (tests, embedding hosts). */
   promptContext?: (cwd: string) => Promise<WorkflowPromptContextState>;
 }
@@ -330,9 +332,10 @@ export function createWorkflowTool(
         `. Run id: ${handle.runId}. Report available: /workflows ${handle.runId} --report.`
       ].join('');
 
-      // Spend of failed or aborted attempts is returned here too, once, when the run completes.
+      // Model entries and tool-result usage are disjoint parts of the same receipt.
+      const usage = outcome.toolUsage ?? outcome.unreportedUsage;
       return {
-        ...(hasUsage(outcome.unreportedUsage) ? { usage: outcome.unreportedUsage } : {}),
+        ...(hasUsage(usage) ? { usage } : {}),
         content: [
           {
             type: 'text',
@@ -395,7 +398,7 @@ export function createWorkflowRunBinding(
     'modelRegistry' | 'model' | 'thinkingLevel' | 'scopedModels' | 'cwd'
   > &
     Partial<Pick<ExtensionContext, 'isProjectTrusted' | 'sessionManager'>>,
-  options: Pick<WorkflowToolOptions, 'profiles' | 'promptContext'> & {
+  options: Pick<WorkflowToolOptions, 'profiles' | 'promptContext' | 'attributeModelUsage'> & {
     signal?: AbortSignal;
     toolCallId?: string;
   } = {}
@@ -437,7 +440,13 @@ export function createWorkflowRunBinding(
     ...(options.signal ? { signal: options.signal } : {}),
     ...(parentSessionFile ? { parentSessionFile } : {}),
     ...(parentSessionFile && options.toolCallId
-      ? { usageDelivery: { sessionFile: parentSessionFile, toolCallId: options.toolCallId } }
+      ? {
+          usageDelivery: {
+            sessionFile: parentSessionFile,
+            toolCallId: options.toolCallId,
+            ...(options.attributeModelUsage ? { attributeModels: true } : {})
+          }
+        }
       : {})
   };
 }
@@ -474,10 +483,11 @@ export function workflowFailureMessage(
 }
 
 function getModelRuntime(modelRegistry: unknown): Models {
-  // Pi exposes the parent ModelRegistry to extensions but no public accessor for its
-  // ModelRuntime (verified through 1.3.0). ModelRuntime implements pi-ai `Models`, which Pi
-  // Durable uses for generation, so subagents share the parent's providers, auth, and request
-  // transforms. Keep this compatibility shim narrow, validated, and loud.
+  // Pi exposes the parent ModelRegistry to extensions but no public accessor for its ModelRuntime
+  // (a private `runtime` field); `model-runtime-binding.test.ts` checks it against Pi's real
+  // classes. ModelRuntime implements pi-ai `Models`, which Pi Durable uses for generation, so
+  // subagents share the parent's providers, auth, and request transforms. Keep this compatibility
+  // shim narrow, validated, and loud.
   const runtime = (modelRegistry as { runtime?: unknown }).runtime;
   if (!isModelRuntime(runtime)) {
     throw new Error(

@@ -1,4 +1,5 @@
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { unsettledReceipts } from './durable/billing.js';
 import { WorkflowHost } from './durable/host.js';
 import { loadWorkflowMcpAllowlist } from './durable/mcp/config.js';
 import { createMcpProvider } from './durable/mcp/provider.js';
@@ -24,7 +25,31 @@ export default function extension(pi: ExtensionAPI) {
     ...(maxAgents === undefined ? {} : { maxAgents })
   });
   const backgroundRuns = new WorkflowBackgroundRuns(pi, host);
-  const options = { profiles: loadWorkflowProfiles(), host, backgroundRuns };
+  // pi.appendUsage writes to the current session, and a stale instance throws. Also throw when the
+  // session file changed, so usage never lands in another session.
+  const appendUsageTo =
+    (ctx: ExtensionContext, file: string | undefined) =>
+    (record: Parameters<ExtensionAPI['appendUsage']>[0]) => {
+      if (ctx.sessionManager.getSessionFile() !== file) {
+        throw new Error('The workflow usage destination changed before delivery');
+      }
+      pi.appendUsage(record);
+    };
+  // A kill before turn_end, or a failed settle, leaves a persisted result without its model
+  // entries, and nothing collects a completed run again. Finish those when the session starts.
+  const recoverUsage = async (ctx: ExtensionContext) => {
+    const file = ctx.sessionManager.getSessionFile();
+    const receipts = file ? unsettledReceipts(ctx.sessionManager.getEntries()) : [];
+    if (file && receipts.length > 0) {
+      await host.recoverDeliveries(file, receipts, appendUsageTo(ctx, file));
+    }
+  };
+  const options = {
+    profiles: loadWorkflowProfiles(),
+    host,
+    backgroundRuns,
+    attributeModelUsage: true
+  };
   const workflowTool = createWorkflowTool(options);
   pi.registerTool(workflowTool);
   registerBuiltinWorkflowCommands(pi, options);
@@ -40,10 +65,7 @@ export default function extension(pi: ExtensionAPI) {
   });
 
   pi.on('session_start', async (_event, ctx) => {
-    const active = pi.getActiveTools();
-    if (!active.includes(workflowTool.name)) {
-      pi.setActiveTools([...active, workflowTool.name]);
-    }
+    await recoverUsage(ctx);
     await backgroundRuns.recover(ctx);
     if (!ctx.hasUI) return;
     const interrupted = host
@@ -62,7 +84,8 @@ export default function extension(pi: ExtensionAPI) {
 
   // message_end is too early: Pi appends the tool result after dispatching that event.
   pi.on('turn_end', async (_event, ctx) => {
-    await host.settleDeliveries(ctx.sessionManager.getSessionFile());
+    const file = ctx.sessionManager.getSessionFile();
+    await host.settleDeliveries(file, appendUsageTo(ctx, file));
   });
 
   pi.on('agent_before_settle', (event, ctx) => {

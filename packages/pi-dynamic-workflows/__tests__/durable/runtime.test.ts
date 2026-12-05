@@ -36,6 +36,7 @@ import type {
 } from '../../src/durable/tasks/contracts.js';
 import { agentBaseKey } from '../../src/durable/tasks/run.js';
 import { WorkflowProfileRoutingError } from '../../src/profiles/contracts.js';
+import { commitStored } from './storage-faults.js';
 
 type Responder = (request: {
   prompt: string;
@@ -737,7 +738,8 @@ return [scan, await agent('edit', { label: 'editor', isolation: 'worktree' })]`;
     const agents = { ...checkpoint.agents };
     delete agents[editor.key];
     agents[legacyKey] = editor.taskId;
-    await storage.commit(
+    await commitStored(
+      storage,
       [
         {
           type: 'task',
@@ -948,7 +950,7 @@ test('inspection and stored-result snapshots retain unresolved compaction failur
       // Same durable state a failed background compaction leaves after the agent has answered.
       (await tx.doc(LiveDoc, conversationId as never)).compactionFailure = {
         taskId: 999 as never,
-        reason: 'threshold',
+        trigger: 'threshold',
         error: 'summary service unavailable'
       };
     }, BACKGROUND_CONTEXT);
@@ -960,6 +962,82 @@ test('inspection and stored-result snapshots retain unresolved compaction failur
     report.attempts[0].compactionFailures?.[conversationId],
     'summary service unavailable'
   );
+  const stored = await runs.resume(handle.runId, {}, binding());
+  const replay = await stored.wait();
+  assert.equal(replay.snapshot.agents[0].warning, 'compaction failed: summary service unavailable');
+  await stored.close();
+});
+
+test('a compaction failure stored by Pi 1.3 with `reason` is read as `trigger`', async () => {
+  respond(() => text('ok'));
+  const runs = host();
+  const handle = await runs.start(
+    {
+      script: `export const meta = { name: 'compaction', description: 'd' }; return await agent('work')`,
+      cwd
+    },
+    binding()
+  );
+  const outcome = await handle.wait();
+  const conversationId = outcome.snapshot.agents[0].conversationId as number;
+  await handle.close();
+  // pi.live version 1 named the field `reason`; version 2 renames it when the document is read.
+  const storage = await openNodeSqliteStorage(runDatabasePath(runs.runsRoot, handle.runId));
+  try {
+    const record = await storage.findDocument(
+      { kind: 'pi.live', scope: { kind: 'conversation', conversationId: conversationId as never } },
+      'current',
+      BACKGROUND_CONTEXT
+    );
+    assert.ok(record);
+    const stored = await storage.document(record.id, 'current', BACKGROUND_CONTEXT);
+    assert.ok(stored);
+    await commitStored(
+      storage,
+      [
+        {
+          type: 'document.change',
+          id: record.id,
+          content: {
+            kind: 'base',
+            version: 1,
+            value: {
+              ...stored.value,
+              compactionFailure: {
+                taskId: 999,
+                reason: 'threshold',
+                error: 'summary service unavailable'
+              }
+            }
+          }
+        }
+      ],
+      BACKGROUND_CONTEXT
+    );
+  } finally {
+    await storage.close(BACKGROUND_CONTEXT);
+  }
+  const report = await runs.report(handle.runId);
+  assert.equal(
+    report.attempts[0].compactionFailures?.[conversationId],
+    'summary service unavailable'
+  );
+  const harness = await Harness.open(
+    await openNodeSqliteStorage(runDatabasePath(runs.runsRoot, handle.runId)),
+    { models: binding().models, registry: createRegistry() },
+    BACKGROUND_CONTEXT
+  );
+  try {
+    const failure = (await harness.snapshot(LiveDoc, conversationId as never, BACKGROUND_CONTEXT))
+      ?.compactionFailure;
+    assert.deepEqual(failure, {
+      taskId: 999,
+      trigger: 'threshold',
+      error: 'summary service unavailable'
+    });
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
   const stored = await runs.resume(handle.runId, {}, binding());
   const replay = await stored.wait();
   assert.equal(replay.snapshot.agents[0].warning, 'compaction failed: summary service unavailable');
@@ -1144,7 +1222,8 @@ test('terminal task faults override stale attempt and agent documents in every r
     for (const id of faultedIds) {
       const record = await storage.task(id as TaskId, BACKGROUND_CONTEXT);
       assert.ok(record);
-      await storage.commit(
+      await commitStored(
+        storage,
         [
           {
             type: 'task',
