@@ -63,6 +63,9 @@ type AssistantToolCallEvent = {
 export default function (pi: ExtensionAPI) {
   const activeSessions = new Set<WidgetSession>();
   let openCache: Opener | null = null;
+  // Set on session_shutdown. Pi replaces the extension instance afterwards, so a window opened
+  // later would never be closed.
+  let shutDown = false;
 
   async function getOpen(): Promise<Opener> {
     if (!openCache) {
@@ -136,6 +139,7 @@ export default function (pi: ExtensionAPI) {
 
       try {
         const open = await getOpen();
+        if (shutDown) return;
         const session = new WidgetSession(open, { title, width, height });
         trackSession(session);
         pendingSessions.set(toolKey(raw, block), session);
@@ -257,6 +261,7 @@ export default function (pi: ExtensionAPI) {
       }
       if (!session) {
         const open = await getOpen();
+        if (shutDown) throw new Error('show_widget cancelled: the session was shut down');
         session = new WidgetSession(open, { title, width, height, floating: params.floating });
         trackSession(session);
       }
@@ -308,6 +313,7 @@ export default function (pi: ExtensionAPI) {
   // ── shutdown ───────────────────────────────────────────────────────────
 
   pi.on('session_shutdown', async () => {
+    shutDown = true;
     closePendingSessions();
     for (const s of activeSessions) s.close();
     activeSessions.clear();
