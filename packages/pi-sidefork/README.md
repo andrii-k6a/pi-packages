@@ -23,7 +23,7 @@ The slash command waits for Pi to finish its current work. Shortcuts only work w
 The new pane is a separate Pi process that doesn't reliably inherit Pi's environment, so Sidefork repeats these settings on its command line:
 
 - `--agent-dir`, when the agent directory isn't `~/.pi/agent`.
-- `--session-dir`, when a custom session directory is in use. Ephemeral sessions have none.
+- `--session-dir`, when a custom session directory is in use, as an absolute path. Ephemeral sessions have none.
 - The restriction and resource flags Pi was started with, as typed: `-t`/`--tools`, `-xt`/`--exclude-tools`, `-nt`, `-nbt`, `-e`/`--extension`, `-ne`, `--no-mcp`, `--skill`, `-ns`, `--prompt-template`, `-np`, `--theme`, `--no-themes`, `-nc`, `--system-prompt`, `--append-system-prompt`, `--models`, and `-na`. This is the set Pi repeats when a terminal resumes a session.
 
 Sidefork doesn't repeat prompts or `@file` arguments, `--api-key`, `--provider`, `--model`, `--thinking`, `--name`, session selection flags (`--session`, `--continue`, `--fork`, …), display flags, `--offline`, flags that extensions register, or other environment variables. `--approve` (`-a`) isn't repeated either: the new pane uses a saved project-trust decision or asks for its own. The forked session keeps its model and thinking level.

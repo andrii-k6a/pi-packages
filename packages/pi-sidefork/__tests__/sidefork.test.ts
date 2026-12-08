@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseArgs, SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 import sidefork from '../src/sidefork.js';
@@ -257,6 +257,34 @@ describe('sidefork command', () => {
     });
   });
 
+  test('opens an absolute fork path when the session directory is relative', async () => {
+    const { commands, state } = setup();
+    const { ctx } = makeCtx('tui');
+    const directory = mkdtempSync(join(tmpdir(), 'pi relative sessions '));
+    try {
+      // Pi writes relative to the directory it started in, and so does this process.
+      const session = SessionManager.create(directory, relative(process.cwd(), directory));
+      // On Windows, relative() returns an absolute path across drives, and this test would prove nothing.
+      assert.ok(!isAbsolute(session.getCustomSessionDir() as string));
+      session.appendMessage({ role: 'user', content: 'shared root', timestamp: 0 });
+      session.appendMessage({ role: 'user', content: 'current branch', timestamp: 0 });
+      ctx.cwd = directory;
+      ctx.sessionManager = session;
+      vi.stubEnv('REX_BLOCK', 'block:origin');
+
+      await commands.sidefork.handler('right', ctx);
+
+      const args = childArgs(state.execCalls[0]);
+      assert.deepEqual(args.slice(0, 3), ['--session-dir', directory, '--session']);
+      const fork = args[3];
+      assert.ok(isAbsolute(fork), `${fork} must not depend on the new pane's directory`);
+      assert.equal(dirname(fork), directory);
+      assert.ok(existsSync(fork));
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   // A timeout or failed post-split hook can leave a pane that still needs the fork file.
   test.each([
     {
@@ -416,6 +444,19 @@ describe('sidefork command', () => {
 
       assert.deepEqual(notifications, []);
       assert.deepEqual(args, ['--session-dir', '/custom/sessions']);
+    });
+
+    test('repeats a relative session directory as an absolute path from the directory Pi started in', async () => {
+      const start = join(tmpdir(), 'pi started here');
+      vi.spyOn(process, 'cwd').mockReturnValue(start);
+
+      // The session was resumed from another project, so the new pane starts elsewhere.
+      const { args, notifications } = await run(unsavedSession('sessions'), (ctx) => {
+        ctx.cwd = join(tmpdir(), 'pi resumed here');
+      });
+
+      assert.deepEqual(notifications, []);
+      assert.deepEqual(args, ['--session-dir', resolve(start, 'sessions')]);
     });
 
     test('repeats an agent directory that is not the default', async () => {

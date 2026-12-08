@@ -103,13 +103,14 @@ function getCustomSessionDir(sessionManager: ExtensionContext['sessionManager'])
 }
 
 // The new pane doesn't inherit Pi's environment, so repeat folders that differ from the defaults.
+// The new pane starts in the session's directory, not Pi's, so a relative folder becomes absolute.
 function storageFlags(customSessionDir: string | undefined): string[] {
   const flags: string[] = [];
   const agentDir = resolve(getAgentDir());
   if (!samePath(agentDir, join(homedir(), CONFIG_DIR_NAME, 'agent'))) {
     flags.push('--agent-dir', agentDir);
   }
-  if (customSessionDir) flags.push('--session-dir', customSessionDir);
+  if (customSessionDir) flags.push('--session-dir', resolve(customSessionDir));
   return flags;
 }
 
@@ -222,8 +223,9 @@ async function forkIntoPane(
       // Like Pi's own fork, keep the session's running directory (it can differ from the header's)
       // and its session directory.
       const sessionManager = SessionManager.open(currentSessionFile, customSessionDir, ctx.cwd);
-      forkFile = sessionManager.createBranchedSession(leafId);
-      if (!forkFile) throw new Error('no fork session was created');
+      const created = sessionManager.createBranchedSession(leafId);
+      if (!created) throw new Error('no fork session was created');
+      forkFile = resolve(created);
       materializeFork(sessionManager, forkFile);
       piArgs.push('--session', forkFile);
     } catch (error) {
