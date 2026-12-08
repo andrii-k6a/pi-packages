@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { type ExtensionAPI, getAgentDir, SettingsManager } from '@earendil-works/pi-coding-agent';
@@ -88,8 +88,19 @@ class ExternalEditorLauncher implements Component {
   invalidate(): void {}
 
   #open(): void {
-    this.#onDone(openExternalMarkdownEditor(this.#tui, this.#initialText, this.#editorCommand));
+    let result: ExternalEditorResult;
+    try {
+      result = openExternalMarkdownEditor(this.#tui, this.#initialText, this.#editorCommand);
+    } catch (error: unknown) {
+      // This runs from setImmediate, so a throw here would leave /feedback waiting forever.
+      result = { ok: false, reason: errorMessage(error) };
+    }
+    this.#onDone(result);
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function isTextBlock(block: unknown): block is TextBlock {
@@ -161,6 +172,13 @@ export function resolveEditorCommand(cwd: string): string | undefined {
   return process.env.VISUAL || process.env.EDITOR || undefined;
 }
 
+/** A review file left behind must not turn a finished edit into an error. */
+function removeReviewFile(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {}
+}
+
 function openExternalMarkdownEditor(
   tui: TUI,
   initialText: string,
@@ -175,7 +193,12 @@ function openExternalMarkdownEditor(
   }
 
   const tempFile = join(tmpdir(), `pi-review-feedback-${Date.now()}-${randomUUID()}.md`);
-  writeFileSync(tempFile, initialText, 'utf8');
+  try {
+    writeFileSync(tempFile, initialText, { encoding: 'utf8', mode: 0o600 });
+  } catch (error: unknown) {
+    removeReviewFile(tempFile);
+    return { ok: false, reason: errorMessage(error) };
+  }
 
   try {
     tui.stop();
@@ -190,8 +213,9 @@ function openExternalMarkdownEditor(
 
     return { ok: true, content: readFileSync(tempFile, 'utf8') };
   } catch (error: unknown) {
-    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    return { ok: false, reason: errorMessage(error) };
   } finally {
+    removeReviewFile(tempFile);
     tui.start();
     tui.requestRender(true);
   }

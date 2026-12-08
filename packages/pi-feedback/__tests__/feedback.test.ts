@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { SettingsManager } from '@earendil-works/pi-coding-agent';
 import { test } from 'vitest';
 import reviewFeedbackExtension from '../src/feedback.js';
@@ -61,7 +69,11 @@ test('feedback command does not open custom TUI outside tui mode', async () => {
 type Launcher = { render(width: number): string[] };
 
 /** Run /feedback in a fake TUI; the launcher's first render opens the external editor. */
-async function runFeedback(options: { cwd: string; sessionDir: string }) {
+async function runFeedback(options: {
+  cwd: string;
+  sessionDir: string;
+  tui?: { start?: () => void };
+}) {
   let handler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
   const entries: Array<{ type: string; data: unknown }> = [];
   const pi = {
@@ -76,7 +88,7 @@ async function runFeedback(options: { cwd: string; sessionDir: string }) {
 
   const notifications: Array<{ message: string; level: string }> = [];
   const editorTexts: string[] = [];
-  const tui = { stop() {}, start() {}, requestRender() {} };
+  const tui = { stop() {}, start() {}, requestRender() {}, ...options.tui };
 
   await handler('', {
     mode: 'tui',
@@ -149,6 +161,7 @@ function sandbox(options: {
       if (previous[name] === undefined) delete process.env[name];
       else process.env[name] = previous[name];
     }
+    for (const dir of [agentDir, cwd, sessionDir]) rmSync(dir, { recursive: true, force: true });
   };
   return { agentDir, cwd, sessionDir, restore };
 }
@@ -229,3 +242,85 @@ test('feedback falls back to EDITOR, and skips with a warning when nothing is co
     none.restore();
   }
 });
+
+test('feedback removes its private review file once the editor closes', async () => {
+  const record = join(mkdtempSync(join(tmpdir(), 'pi-feedback-record-')), 'editor.txt');
+  // `$0` is the review file the launcher appends to the command.
+  const editor = `sh -c 'echo "$0" > "${record}"; ls -l "$0" >> "${record}"; printf "edited\\n" > "$0"'`;
+  const box = sandbox({ env: { EDITOR: editor } });
+  try {
+    const { entries } = await runFeedback(box);
+
+    assert.ok(entries.some((entry) => entry.type === 'review-feedback-pending'));
+    const [file, permissions] = readFileSync(record, 'utf8').split('\n');
+    assert.match(permissions, /^-rw-------/);
+    assert.equal(existsSync(file), false);
+  } finally {
+    box.restore();
+    rmSync(dirname(record), { recursive: true, force: true });
+  }
+});
+
+test('feedback still finishes, and removes its review file, when the TUI cannot restart', async () => {
+  const record = join(mkdtempSync(join(tmpdir(), 'pi-feedback-record-')), 'editor.txt');
+  const editor = `sh -c 'echo "$0" > "${record}"; printf "edited\\n" > "$0"'`;
+  const box = sandbox({ env: { EDITOR: editor } });
+  try {
+    const { entries, notifications } = await runFeedback({
+      ...box,
+      tui: {
+        start() {
+          throw new Error('terminal lost');
+        }
+      }
+    });
+
+    assert.equal(entries.length, 0);
+    assert.equal(notifications.at(-1)?.message, 'Review feedback skipped: terminal lost');
+    assert.equal(existsSync(readFileSync(record, 'utf8').trim()), false);
+  } finally {
+    box.restore();
+    rmSync(dirname(record), { recursive: true, force: true });
+  }
+});
+
+test('feedback reports a review file it cannot write instead of throwing', async () => {
+  const box = sandbox({ env: { EDITOR: 'true' } });
+  const previousTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = join(box.cwd, 'missing');
+  try {
+    const { entries, notifications } = await runFeedback(box);
+
+    assert.equal(entries.length, 0);
+    assert.match(notifications.at(-1)?.message ?? '', /^Review feedback skipped: ENOENT/);
+  } finally {
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
+    box.restore();
+  }
+});
+
+// A directory that is not writable also blocks deleting the file in it, and root ignores that.
+test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'feedback still returns the edit when it cannot delete its review file',
+  async () => {
+    const box = sandbox({
+      // `$0` is the review file; the editor edits it, then locks its directory.
+      env: { EDITOR: `sh -c 'printf "edited\\n" > "$0"; chmod 555 "$(dirname "$0")"'` }
+    });
+    const reviewTmp = join(box.cwd, 'tmp');
+    mkdirSync(reviewTmp);
+    const previousTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = reviewTmp;
+    try {
+      const { entries } = await runFeedback(box);
+
+      assert.ok(entries.some((entry) => entry.type === 'review-feedback-pending'));
+    } finally {
+      chmodSync(reviewTmp, 0o755);
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+      box.restore();
+    }
+  }
+);
