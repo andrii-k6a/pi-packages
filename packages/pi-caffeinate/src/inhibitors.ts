@@ -17,15 +17,21 @@ export interface PlatformDetails {
   environment?: NodeJS.ProcessEnv;
   commandExists?: (command: string) => boolean;
   isWsl?: boolean;
+  /** The process that `caffeinate -w` waits for. */
+  pid?: number;
 }
 
+// Pi stops its inhibitor on shutdown, but a killed Pi cannot. The inhibitor therefore ends with Pi
+// on its own: `caffeinate -w` waits for Pi's pid, and the systemd-inhibit command (`cat`) reads a
+// pipe that Pi holds, which the kernel closes when Pi dies, even before anyone reaps it.
 export function selectInhibitor(
   mode: CaffeinateMode,
   {
     platform = process.platform,
     environment = process.env,
     commandExists = commandOnPath,
-    isWsl = runningInWsl()
+    isWsl = runningInWsl(),
+    pid = process.pid
   }: PlatformDetails = {}
 ): InhibitorCommand | undefined {
   const custom = environment.PI_CAFFEINATE_COMMAND;
@@ -35,7 +41,7 @@ export function selectInhibitor(
       return { executable, args, label: `custom command (${executable})`, custom: true };
   }
 
-  if (platform === 'darwin') return macInhibitor(mode);
+  if (platform === 'darwin') return macInhibitor(mode, pid);
   if (platform === 'win32') return windowsInhibitor('powershell.exe', mode);
   if (platform !== 'linux') return undefined;
 
@@ -48,26 +54,26 @@ export function selectInhibitor(
         '--who=pi-caffeinate',
         '--why=Pi agent is active',
         '--mode=block',
-        'sleep',
-        'infinity'
+        'cat'
       ],
       label: `systemd-inhibit (${formatMode(mode)})`,
+      releaseOnStdinClose: true,
       ...(mode === 'display' ? { needsScreenSaverInhibit: true } : {})
     };
   }
   if (commandExists('caffeinate')) {
     return {
-      ...macInhibitor(mode),
+      ...macInhibitor(mode, pid),
       ...(mode === 'display' ? { needsScreenSaverInhibit: true } : {})
     };
   }
   return undefined;
 }
 
-function macInhibitor(mode: CaffeinateMode): InhibitorCommand {
+function macInhibitor(mode: CaffeinateMode, pid: number): InhibitorCommand {
   return {
     executable: 'caffeinate',
-    args: mode === 'system' ? ['-ims'] : ['-dimsu'],
+    args: [mode === 'system' ? '-ims' : '-dimsu', '-w', String(pid)],
     label: `caffeinate (${formatMode(mode)})`
   };
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -14,7 +15,11 @@ import caffeinate, {
   windowsInhibitorScript
 } from '../src/caffeinate.js';
 import type { ScreenSaverClient, ScreenSaverFactory } from '../src/dbus-inhibit.js';
-import { type ProcessStarter, stopInhibitorProcess } from '../src/inhibitor-process.js';
+import {
+  type ProcessStarter,
+  startInhibitorProcess,
+  stopInhibitorProcess
+} from '../src/inhibitor-process.js';
 import type { InhibitorCommand } from '../src/inhibitors.js';
 import { normalizeCaffeinateSettings, saveSettings } from '../src/settings.js';
 
@@ -222,7 +227,6 @@ test('parses commands, completions, custom commands, and platform inhibitor choi
   });
   assert.equal(systemd?.executable, 'systemd-inhibit');
   assert.ok(systemd?.args.includes('--what=idle:sleep'));
-  assert.deepEqual(systemd?.args.slice(-2), ['sleep', 'infinity']);
   assert.equal(systemd?.needsScreenSaverInhibit, true);
 
   const wsl = selectInhibitor('system', {
@@ -236,6 +240,125 @@ test('parses commands, completions, custom commands, and platform inhibitor choi
   assert.match(windowsInhibitorScript('display'), /0x80000003/);
   assert.equal(formatMode('system'), 'system-awake');
 });
+
+test('built-in inhibitors are tied to Pi, so a killed Pi cannot keep the machine awake', () => {
+  const mac = selectInhibitor('system', { platform: 'darwin', environment: {}, pid: 4242 });
+  assert.deepEqual(mac?.args, ['-ims', '-w', '4242']);
+  assert.deepEqual(
+    selectInhibitor('display', { platform: 'darwin', environment: {}, pid: 7 })?.args,
+    ['-dimsu', '-w', '7']
+  );
+  assert.deepEqual(selectInhibitor('system', { platform: 'darwin', environment: {} })?.args, [
+    '-ims',
+    '-w',
+    String(process.pid)
+  ]);
+
+  const linuxCaffeinate = selectInhibitor('system', {
+    platform: 'linux',
+    environment: {},
+    commandExists: (command) => command === 'caffeinate',
+    isWsl: false,
+    pid: 4242
+  });
+  assert.deepEqual(linuxCaffeinate?.args, ['-ims', '-w', '4242']);
+
+  // systemd-inhibit holds its lock only while its command runs. The command waits on a stdin pipe
+  // that Pi holds, so the lock ends when that pipe closes, including when Pi dies.
+  for (const mode of ['system', 'display'] as const) {
+    const systemd = selectInhibitor(mode, {
+      platform: 'linux',
+      environment: {},
+      commandExists: (command) => command === 'systemd-inhibit',
+      isWsl: false
+    });
+    assert.equal(systemd?.executable, 'systemd-inhibit');
+    assert.equal(systemd?.releaseOnStdinClose, true);
+    assert.deepEqual(systemd?.args.slice(-2), ['--mode=block', 'cat']);
+  }
+});
+
+/** True while `pid` runs. A zombie, which its parent has not reaped yet, has already ended. */
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  const state = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  return !state.stdout.trim().startsWith('Z');
+}
+
+test.skipIf(process.platform === 'win32')(
+  'the command inside systemd-inhibit ends when Pi is killed',
+  { timeout: 20_000 },
+  async () => {
+    const systemd = selectInhibitor('system', {
+      platform: 'linux',
+      environment: {},
+      commandExists: (command) => command === 'systemd-inhibit',
+      isWsl: false
+    });
+    assert.ok(systemd?.releaseOnStdinClose);
+    // What systemd-inhibit would run, without taking a real sleep lock.
+    const [executable, ...args] = systemd.args.slice(systemd.args.indexOf('--mode=block') + 1);
+    // A stand-in for Pi starts the command the way startInhibitorProcess does, with a piped stdin.
+    const standIn = spawn(
+      process.execPath,
+      [
+        '-e',
+        `const { spawn } = require('node:child_process');
+         const child = spawn(${JSON.stringify(executable)}, ${JSON.stringify(args)},
+           { stdio: ['pipe', 'ignore', 'ignore'] });
+         console.log(child.pid);
+         setInterval(() => {}, 1000);`
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] }
+    );
+    let inhibitorPid: number | undefined;
+    try {
+      inhibitorPid = await new Promise<number>((resolve, reject) => {
+        standIn.stdout.once('data', (chunk) => resolve(Number(String(chunk).trim())));
+        standIn.once('error', reject);
+      });
+      assert.equal(isRunning(inhibitorPid), true, 'the command must run while Pi is alive');
+
+      standIn.kill('SIGKILL');
+
+      await vi.waitFor(() => assert.equal(isRunning(inhibitorPid as number), false), {
+        timeout: 10_000,
+        interval: 50
+      });
+    } finally {
+      standIn.kill('SIGKILL');
+      if (inhibitorPid !== undefined && isRunning(inhibitorPid)) process.kill(inhibitorPid);
+    }
+  }
+);
+
+test.skipIf(process.platform === 'win32')(
+  'stopping an inhibitor that waits on stdin ends it by closing the pipe',
+  async () => {
+    const command: InhibitorCommand = {
+      executable: 'cat',
+      args: [],
+      label: 'cat',
+      releaseOnStdinClose: true
+    };
+    const exits: string[] = [];
+    const child = startInhibitorProcess(
+      command,
+      (error) => {
+        throw error;
+      },
+      (description) => exits.push(description)
+    );
+
+    stopInhibitorProcess(child, command);
+
+    await vi.waitFor(() => assert.deepEqual(exits, ['code 0']));
+  }
+);
 
 test('parses the defined shell-free custom-command grammar', () => {
   assert.deepEqual(

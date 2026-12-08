@@ -34,18 +34,22 @@ not expose direct-command output.
 
 ## Platform behavior
 
-- macOS uses `caffeinate`.
+- macOS uses `caffeinate -w <pi pid>`.
 - Windows uses a PowerShell process that maintains the appropriate execution-state flag.
 - WSL uses `powershell.exe` when it is available.
-- Linux uses `systemd-inhibit --what=sleep ... sleep infinity` for system mode.
-  Display mode uses `systemd-inhibit --what=idle:sleep ... sleep infinity` and
-  also asks the standard ScreenSaver session service for idle inhibition.
+- Linux uses `systemd-inhibit --what=sleep ... cat` for system mode. Display mode uses
+  `systemd-inhibit --what=idle:sleep ... cat` and also asks the standard ScreenSaver
+  session service for idle inhibition. `cat` waits on a pipe from Pi, so the lock lasts
+  until Pi closes the pipe.
 - On Linux without systemd, `caffeinate` is used when present. Display mode also
   attempts ScreenSaver idle inhibition; when no command is available, a successful
   ScreenSaver request remains a partial display-only fallback.
 
-The systemd child is deliberately long-lived. `/caffeinate stop` stops only the
-current inhibitor; the next `agent_start` event starts a new one.
+The inhibitor child is deliberately long-lived. `/caffeinate stop` stops only the
+current inhibitor; the next `agent_start` event starts a new one. The built-in
+inhibitors end with Pi even when Pi is killed and cannot stop them: `caffeinate -w`
+exits with Pi's process, and the pipe to `cat` or PowerShell closes when Pi dies.
+A custom `PI_CAFFEINATE_COMMAND` has no such guard.
 
 ## Settings
 
