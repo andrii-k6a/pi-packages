@@ -32,7 +32,8 @@
       "./packages/pi-generative-ui/src/generative-ui.ts",
       "./packages/pi-sidefork/src/sidefork.ts",
       "./packages/pi-caffeinate/src/caffeinate.ts",
-      "./packages/pi-ask-question/src/ask-question.ts"
+      "./packages/pi-ask-question/src/ask-question.ts",
+      "./packages/pi-subagent/src/subagent.ts"
     ],
     "skills": [
       "./skills"

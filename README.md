@@ -14,6 +14,7 @@ Pi packages can include extensions, skills, prompt templates, and themes. See th
 | [@andrii-k6a/pi-sidefork](./packages/pi-sidefork/) | Extension | Fork the current Pi session into a new pane in tmux or Rex (`/sidefork [direction]`) |
 | [@andrii-k6a/pi-ask-question](./packages/pi-ask-question/) | Extension | Ask up to four multiple-choice questions in a terminal dialog and return structured answers (`ask_user_question`) |
 | [@andrii-k6a/pi-caffeinate](./packages/pi-caffeinate/) | Extension | Keep the computer awake while an agent run is active |
+| [@andrii-k6a/pi-subagent](./packages/pi-subagent/) | Extension | Run subagents in parallel from `codemode` scripts with an `agent` tool |
 | [engineering-discipline](./skills/engineering-discipline/) | Skill | Coding philosophy for non-trivial work |
 | [searxng](./skills/searxng/) | Skill | Discover sources through local SearXNG search |
 | [defuddle](./skills/defuddle/) | Skill | Read static web pages as clean Markdown |
