@@ -28,6 +28,12 @@ rules:
     conversation, try it with one trivial call (`prompt: "Reply OK."`, `thinking: "off"`, `tools:
     []`). Raise `thinking` only for hard items.
   - >-
+    When you choose a model for `agent`, prefer the newest version of a model, whether it is cheap
+    or expensive. A newer version is usually better in quality, speed, and cost, and an older one
+    can be less capable and still cost more. If the list has two versions of the same family and
+    tier, such as `gpt-6.2-terra` and `gpt-6.1-terra`, pass the higher one. Compare the version
+    numbers in the ids, and the dates if the ids have them.
+  - >-
     At most {{agentLimit}} `agent` calls run at once. Extra calls wait, so do not write a pool.
     Leave the script's `timeout_ms` unset. The 60000 in the `@options` example would cancel every
     running agent after a minute. If you set it, set it above the run time you expect.
