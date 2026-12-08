@@ -3,7 +3,7 @@ import { StringEnum } from '@earendil-works/pi-ai';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
-import type { Opener } from './glimpse-window.js';
+import type { Opener, OpenOptions } from './glimpse-window.js';
 import { AVAILABLE_MODULES, getGuidelines, type Module } from './guidelines.js';
 import { WidgetSession } from './session.js';
 
@@ -17,6 +17,9 @@ const ReadMeParams = Type.Object({
   })
 });
 
+// widget_code comes last because the window opens with the first widget_code chunk. Models usually
+// emit arguments in schema order, so the title and size have streamed by then. If a model does not,
+// execute() reopens the window with the right ones.
 const ShowWidgetParams = Type.Object({
   i_have_seen_read_me: Type.Boolean({
     description: 'Confirm you have already called visualize_read_me in this conversation.'
@@ -24,16 +27,16 @@ const ShowWidgetParams = Type.Object({
   title: Type.String({
     description: 'Short snake_case identifier for this widget (used as window title).'
   }),
-  widget_code: Type.String({
-    description:
-      'HTML or SVG code to render. For SVG: raw SVG starting with <svg>. ' +
-      'For HTML: raw content fragment, no DOCTYPE/<html>/<head>/<body>.'
-  }),
   width: Type.Optional(Type.Number({ description: 'Window width in pixels. Default: 800.' })),
   height: Type.Optional(Type.Number({ description: 'Window height in pixels. Default: 600.' })),
   floating: Type.Optional(
     Type.Boolean({ description: 'Keep window always on top. Default: false.' })
-  )
+  ),
+  widget_code: Type.String({
+    description:
+      'HTML or SVG code to render. For SVG: raw SVG starting with <svg>. ' +
+      'For HTML: raw content fragment, no DOCTYPE/<html>/<head>/<body>.'
+  })
 });
 
 interface ReadMeDetails {
@@ -60,6 +63,21 @@ type AssistantToolCallEvent = {
   toolCall?: { id?: string; arguments?: Record<string, unknown> };
 };
 
+function windowOptions(args: Record<string, unknown>): OpenOptions {
+  return {
+    title: String(args.title ?? 'Widget').replace(/_/g, ' '),
+    width: typeof args.width === 'number' ? args.width : 800,
+    height: typeof args.height === 'number' ? args.height : 600,
+    floating: args.floating === true
+  };
+}
+
+function sameWindow(a: OpenOptions, b: OpenOptions): boolean {
+  return (
+    a.title === b.title && a.width === b.width && a.height === b.height && a.floating === b.floating
+  );
+}
+
 export default function (pi: ExtensionAPI) {
   const activeSessions = new Set<WidgetSession>();
   let openCache: Opener | null = null;
@@ -78,11 +96,15 @@ export default function (pi: ExtensionAPI) {
   // ── Streaming bridge ───────────────────────────────────────────────────
   //
   // While show_widget streams, we want the user to see partial content
-  // before the tool call finishes. The session is created on toolcall_start
-  // and `execute()` later picks it up by content index.
+  // before the tool call finishes. The session is created with the first
+  // widget_code chunk (some providers start a call with empty arguments, so
+  // toolcall_start cannot size the window) and `execute()` later picks it up
+  // by tool call id.
 
   const pendingSessions = new Map<string, WidgetSession>();
-  const completedSessions: WidgetSession[] = [];
+  const completedSessions = new Map<string, WidgetSession>();
+  // Calls whose window failed to open. Without this every later chunk would retry and log again.
+  const failedOpens = new Set<string>();
 
   function indexKey(contentIndex: number): string {
     return `index:${contentIndex}`;
@@ -119,9 +141,30 @@ export default function (pi: ExtensionAPI) {
 
   function closePendingSessions(): void {
     for (const session of new Set(pendingSessions.values())) session.close();
-    for (const session of completedSessions) session.close();
+    for (const session of completedSessions.values()) session.close();
     pendingSessions.clear();
-    completedSessions.length = 0;
+    completedSessions.clear();
+  }
+
+  async function openStreamingSession(
+    raw: AssistantToolCallEvent,
+    block: ToolCallBlock
+  ): Promise<WidgetSession | undefined> {
+    const key = toolKey(raw, block);
+    if (failedOpens.has(key)) return undefined;
+    try {
+      const open = await getOpen();
+      if (shutDown) return undefined;
+      const session = new WidgetSession(open, windowOptions(block.arguments ?? {}));
+      trackSession(session);
+      pendingSessions.set(key, session);
+      pendingSessions.set(indexKey(raw.contentIndex), session);
+      return session;
+    } catch (err) {
+      failedOpens.add(key);
+      console.error('[generative-ui] failed to open streaming window:', err);
+      return undefined;
+    }
   }
 
   pi.on('message_update', async (event) => {
@@ -129,32 +172,22 @@ export default function (pi: ExtensionAPI) {
     if (!raw) return;
 
     if (raw.type === 'toolcall_start') {
+      // A stream cut off before toolcall_end leaves state under its index and id. Some providers
+      // reuse both, so this call starts clean.
       const block = raw.partial?.content?.[raw.contentIndex];
-      if (block?.type !== 'toolCall' || block.name !== 'show_widget') return;
-
-      const args = block.arguments ?? {};
-      const title = String(args.title ?? 'Widget').replace(/_/g, ' ');
-      const width = typeof args.width === 'number' ? args.width : 800;
-      const height = typeof args.height === 'number' ? args.height : 600;
-
-      try {
-        const open = await getOpen();
-        if (shutDown) return;
-        const session = new WidgetSession(open, { title, width, height });
-        trackSession(session);
-        pendingSessions.set(toolKey(raw, block), session);
-        pendingSessions.set(indexKey(raw.contentIndex), session);
-      } catch (err) {
-        console.error('[generative-ui] failed to open streaming window:', err);
-      }
+      pendingSessions.delete(indexKey(raw.contentIndex));
+      pendingSessions.delete(toolKey(raw, block));
+      failedOpens.delete(toolKey(raw, block));
       return;
     }
 
     if (raw.type === 'toolcall_delta') {
       const block = raw.partial?.content?.[raw.contentIndex];
-      const session = getPendingSession(raw, block);
-      const html = block?.arguments?.widget_code;
-      if (session && typeof html === 'string') session.onChunk(html);
+      if (block?.type !== 'toolCall' || block.name !== 'show_widget') return;
+      const html = block.arguments?.widget_code;
+      if (typeof html !== 'string') return;
+      const session = getPendingSession(raw, block) ?? (await openStreamingSession(raw, block));
+      session?.onChunk(html);
       return;
     }
 
@@ -164,7 +197,7 @@ export default function (pi: ExtensionAPI) {
       if (!session) return;
       if (typeof html === 'string') await session.onComplete(html);
       deletePendingSession(raw);
-      if (!completedSessions.includes(session)) completedSessions.push(session);
+      completedSessions.set(toolKey(raw), session);
       return;
     }
   });
@@ -237,32 +270,41 @@ export default function (pi: ExtensionAPI) {
     parameters: ShowWidgetParams,
 
     async execute(id, params, signal) {
+      // The window streamed for this call is this call's to reuse or to close.
+      let session = pendingSessions.get(id);
+      if (session) {
+        deleteSessionAliases(session);
+      } else {
+        session = completedSessions.get(id);
+        completedSessions.delete(id);
+      }
+
       if (!params.i_have_seen_read_me) {
+        session?.close();
         throw new Error(
           'You must call visualize_read_me before show_widget. Set i_have_seen_read_me: true after doing so.'
         );
       }
       if (signal?.aborted) {
+        session?.close();
         throw new Error('show_widget aborted before execution');
       }
 
       const code = params.widget_code;
       const isSVG = code.trimStart().startsWith('<svg');
-      const title = params.title.replace(/_/g, ' ');
-      const width = params.width ?? 800;
-      const height = params.height ?? 600;
+      const options = windowOptions(params);
+      const { title, width, height } = options;
 
-      // Reuse the streaming session if present; otherwise open one now.
-      let session = pendingSessions.get(id);
-      if (session) {
-        deleteSessionAliases(session);
-      } else {
-        session = completedSessions.shift();
+      // A model that streamed the title, size or floating flag after widget_code got a window with
+      // the defaults, and a window cannot change them once it is open.
+      if (session && !sameWindow(session.options, options)) {
+        session.close();
+        session = undefined;
       }
       if (!session) {
         const open = await getOpen();
         if (shutDown) throw new Error('show_widget cancelled: the session was shut down');
-        session = new WidgetSession(open, { title, width, height, floating: params.floating });
+        session = new WidgetSession(open, options);
         trackSession(session);
       }
 

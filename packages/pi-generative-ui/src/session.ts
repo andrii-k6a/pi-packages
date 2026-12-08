@@ -30,6 +30,7 @@ export type { Opener, OpenOptions } from './glimpse-window.js';
 
 export class WidgetSession {
   readonly win: GlimpseWindowLike;
+  readonly options: OpenOptions;
   private readonly rpc: RpcHost;
   private readonly readyPromise: Promise<void>;
   private latestHTML = '';
@@ -38,8 +39,9 @@ export class WidgetSession {
   private finalized = false;
   private closed = false;
 
-  constructor(open: Opener, opts: OpenOptions) {
-    this.win = open(RUNTIME_HTML, opts);
+  constructor(open: Opener, options: OpenOptions) {
+    this.options = options;
+    this.win = open(RUNTIME_HTML, options);
 
     let markReady: () => void = () => {};
     this.readyPromise = new Promise<void>((resolve) => {
