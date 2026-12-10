@@ -43,7 +43,9 @@ If your terminal doesn't pass these key combinations through to Pi, use `/sidefo
 
 ## Startup and recovery
 
-A successful split confirms pane creation, not Pi startup. The new pane needs `pi` on its `PATH`. Rex uses a login shell, whose `PATH` may differ from the original pane's.
+Rex starts Pi through an interactive login shell, which reads startup files such as `~/.zshrc`.
+
+A successful split confirms pane creation, not Pi startup. The new pane needs `pi` on its `PATH`.
 
 A failed or timed-out split can still leave a pane open in tmux or Rex. Sidefork keeps any saved fork and reports the backend, the error, and the fork path if available. Check for a new pane first. If the saved fork isn't already open, resume it with `pi --session "<fork-path>"`, adding the same `--agent-dir` or `--session-dir` if the original Pi used one.
 

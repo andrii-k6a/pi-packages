@@ -121,6 +121,7 @@ function splitArgs(target: PaneTarget, direction: Direction, cwd: string, piArgs
     return [
       '--autostart=false',
       'split',
+      '--interactive',
       '-b',
       target.id,
       `--split=${placement}`,

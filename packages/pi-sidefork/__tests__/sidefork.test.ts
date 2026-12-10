@@ -173,7 +173,7 @@ describe('sidefork command', () => {
     ['right', 'right'],
     ['  UP ', 'above'],
     ['down', 'below']
-  ])('opens a Rex pane for an unsaved session (%s)', async (direction, split) => {
+  ])('uses interactive startup for unsaved Rex forks (%s)', async (direction, split) => {
     const { commands, state } = setup();
     const { ctx, notifications } = makeCtx('tui');
     ctx.sessionManager = {
@@ -192,6 +192,7 @@ describe('sidefork command', () => {
         [
           '--autostart=false',
           'split',
+          '--interactive',
           '-b',
           'block:origin',
           `--split=${split}`,
